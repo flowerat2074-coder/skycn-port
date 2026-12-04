@@ -145,18 +145,12 @@ enum RenderResolution: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .native: return "最高（原生 Retina）"
-        case .qhd:    return "高（2560 × 1440）"
-        case .fhd:    return "中（1920 × 1080）"
+        case .native: return "最高渲染"
+        case .qhd:    return "高等渲染"
+        case .fhd:    return "中等渲染"
         }
     }
-    var shortTitle: String {
-        switch self {
-        case .native: return "原生 2x"
-        case .qhd:    return "2560×1440"
-        case .fhd:    return "1920×1080"
-        }
-    }
+    var shortTitle: String { title }
     var size: (Int, Int)? {
         switch self {
         case .native: return nil
@@ -198,6 +192,7 @@ final class ContainerStore {
            let list = try? JSONDecoder().decode([Container].self, from: data), !list.isEmpty {
             items = list
             adoptOrphans()
+            renameLegacyContainers()
             migrateToDocuments()
             return
         }
@@ -220,6 +215,7 @@ final class ContainerStore {
         }
         items = migrated
         adoptOrphans()
+        renameLegacyContainers()
         migrateToDocuments()
         save()
         dbg("containers migrated: \(items.count)")
@@ -257,6 +253,20 @@ final class ContainerStore {
                 changed = true
                 dbg("migrate container \(c.name) -> \(targetPrefix)")
             }
+        }
+        if changed { save() }
+    }
+
+    /// 旧命名「容器 #N」统一迁移为 Sky #NNN
+    private func renameLegacyContainers() {
+        var changed = false
+        var n = 1
+        for i in items.indices {
+            if items[i].name.hasPrefix("容器 #") {
+                items[i].name = "Sky #\(String(format: "%03d", n))"
+                changed = true
+            }
+            n += 1
         }
         if changed { save() }
     }
@@ -368,122 +378,97 @@ final class FlippedView: NSView {
 final class ContainerRowView: NSView {
     let container: Container
     let index: Int
-    var onLaunch: ((Container) -> Void)?
-    var onKill: ((Container) -> Void)?
-    var onSettings: ((Container) -> Void)?
-    var onDelete: ((Container) -> Void)?
+    var onToggle: ((Container) -> Void)?
+    var onMore: ((Container, String) -> Void)?
 
     private let nameLabel = NSTextField(labelWithString: "")
-    private let metaLabel = NSTextField(labelWithString: "")
+    private let resLabel = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
     private let thumb = NSImageView()
-    private let launchButton = PillButton()
-    private let killButton = PillButton()
-    private let settingsButton = PillButton()
-    private let deleteButton = PillButton()
-    private let resLabel = NSTextField(labelWithString: "")
+    private let toggleButton = PillButton()
+    private let moreButton = NSPopUpButton(frame: .zero, pullsDown: true)
 
     init(container: Container, index: Int, width: CGFloat) {
         self.container = container
         self.index = index
-        let h: CGFloat = 88
+        let h: CGFloat = 78
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: h))
         wantsLayer = true
-        layer?.cornerRadius = 10
 
-        thumb.image = placeholderThumbnail(index: index, size: NSSize(width: 96, height: 54))
-        thumb.frame = NSRect(x: 10, y: 17, width: 96, height: 54)
+        thumb.image = placeholderThumbnail(index: index, size: NSSize(width: 84, height: 48))
+        thumb.frame = NSRect(x: 8, y: (h - 48) / 2, width: 84, height: 48)
         thumb.imageScaling = .scaleAxesIndependently
         thumb.wantsLayer = true
-        thumb.layer?.cornerRadius = 8
+        thumb.layer?.cornerRadius = 7
         thumb.layer?.masksToBounds = true
         addSubview(thumb)
 
         nameLabel.stringValue = container.name
-        nameLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        nameLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         nameLabel.textColor = .white
         nameLabel.lineBreakMode = .byTruncatingTail
-        nameLabel.frame = NSRect(x: 118, y: h - 32, width: width - 360, height: 20)
+        nameLabel.frame = NSRect(x: 102, y: h - 26, width: width - 340, height: 18)
         addSubview(nameLabel)
 
-        metaLabel.stringValue = ""
-        metaLabel.font = .systemFont(ofSize: 10)
-        metaLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1)
-        metaLabel.frame = NSRect(x: 118, y: h - 50, width: width - 360, height: 14)
-        addSubview(metaLabel)
-
-        statusLabel.stringValue = "未运行"
-        statusLabel.font = .systemFont(ofSize: 10, weight: .medium)
-        statusLabel.textColor = NSColor(calibratedWhite: 0.7, alpha: 1)
-        statusLabel.frame = NSRect(x: 118, y: 16, width: 120, height: 14)
-        addSubview(statusLabel)
-
         let res = RenderResolution(rawValue: container.resolution ?? "native") ?? .native
-        resLabel.stringValue = res.shortTitle
-        resLabel.font = .systemFont(ofSize: 10, weight: .semibold)
-        resLabel.textColor = NSColor(calibratedRed: 0.45, green: 0.78, blue: 1.0, alpha: 1)
-        resLabel.frame = NSRect(x: 200, y: h - 50, width: 140, height: 14)
+        resLabel.stringValue = res.title
+        resLabel.font = .systemFont(ofSize: 10, weight: .medium)
+        resLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+        resLabel.frame = NSRect(x: 102, y: h - 44, width: 160, height: 14)
         addSubview(resLabel)
 
-        // 右侧按钮：打开 / 关闭 / 设置 / 删除
-        let btnW: CGFloat = 50, btnH: CGFloat = 26, gap: CGFloat = 6
-        var bx = width - 10 - btnW
-        deleteButton.title = "删除"
-        deleteButton.fillColor = NSColor(calibratedRed: 0.85, green: 0.30, blue: 0.32, alpha: 1)
-        deleteButton.textColor = .white
-        deleteButton.target = self
-        deleteButton.action = #selector(deleteTapped)
-        deleteButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
-        addSubview(deleteButton)
+        statusLabel.stringValue = "○ 未启动"
+        statusLabel.font = .systemFont(ofSize: 10, weight: .medium)
+        statusLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+        statusLabel.frame = NSRect(x: 102, y: 10, width: 140, height: 14)
+        addSubview(statusLabel)
 
-        bx -= btnW + gap
-        settingsButton.title = "设置"
-        settingsButton.fillColor = NSColor(calibratedWhite: 0.28, alpha: 1)
-        settingsButton.textColor = .white
-        settingsButton.target = self
-        settingsButton.action = #selector(settingsTapped)
-        settingsButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
-        addSubview(settingsButton)
+        // 更多（下拉菜单）
+        moreButton.pullsDown = true
+        moreButton.addItem(withTitle: "更多")
+        for t in ["设置", "访问", "复制", "删除"] { moreButton.addItem(withTitle: t) }
+        moreButton.font = .systemFont(ofSize: 11)
+        moreButton.target = self
+        moreButton.action = #selector(moreChanged)
+        moreButton.frame = NSRect(x: width - 8 - 58, y: (h - 26) / 2, width: 58, height: 26)
+        addSubview(moreButton)
 
-        bx -= btnW + gap
-        killButton.title = "关闭"
-        killButton.fillColor = NSColor(calibratedWhite: 0.24, alpha: 1)
-        killButton.textColor = .white
-        killButton.target = self
-        killButton.action = #selector(killTapped)
-        killButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
-        addSubview(killButton)
-
-        bx -= btnW + gap
-        launchButton.title = "打开"
-        launchButton.fillColor = NSColor(calibratedRed: 0.20, green: 0.52, blue: 0.98, alpha: 1)
-        launchButton.textColor = .white
-        launchButton.target = self
-        launchButton.action = #selector(launchTapped)
-        launchButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
-        addSubview(launchButton)
+        toggleButton.title = "启动"
+        toggleButton.fillColor = NSColor(calibratedRed: 0.20, green: 0.52, blue: 0.98, alpha: 1)
+        toggleButton.textColor = .white
+        toggleButton.target = self
+        toggleButton.action = #selector(toggleTapped)
+        toggleButton.frame = NSRect(x: width - 8 - 58 - 8 - 64, y: (h - 26) / 2, width: 64, height: 26)
+        addSubview(toggleButton)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor(calibratedWhite: 0.13, alpha: 1).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+        NSBezierPath(roundedRect: bounds, xRadius: 9, yRadius: 9).fill()
     }
 
     func setRunning(_ running: Bool) {
-        statusLabel.stringValue = running ? "运行中" : "未运行"
+        statusLabel.stringValue = running ? "● 启动中" : "○ 未启动"
         statusLabel.textColor = running
             ? NSColor(calibratedRed: 0.4, green: 0.85, blue: 0.55, alpha: 1)
-            : NSColor(calibratedWhite: 0.7, alpha: 1)
-        launchButton.isEnabled = !running
-        killButton.isEnabled = running
+            : NSColor(calibratedWhite: 0.62, alpha: 1)
+        toggleButton.title = running ? "停止" : "启动"
+        toggleButton.fillColor = running
+            ? NSColor(calibratedWhite: 0.28, alpha: 1)
+            : NSColor(calibratedRed: 0.20, green: 0.52, blue: 0.98, alpha: 1)
     }
 
-    @objc func launchTapped() { onLaunch?(container) }
-    @objc func killTapped() { onKill?(container) }
-    @objc func settingsTapped() { onSettings?(container) }
-    @objc func deleteTapped() { onDelete?(container) }
+    @objc func toggleTapped() { onToggle?(container) }
+
+    @objc func moreChanged() {
+        let title = moreButton.titleOfSelectedItem ?? ""
+        if ["设置", "访问", "复制", "删除"].contains(title) {
+            onMore?(container, title)
+        }
+        moreButton.selectItem(at: 0)
+    }
 }
 
 // MARK: - 主控制器
@@ -502,11 +487,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildMenu()
         requestMicPermission()
 
-        let W: CGFloat = 600, H: CGFloat = 400
+        let W: CGFloat = 600, H: CGFloat = 240
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H),
                          styleMask: [.titled, .closable, .miniaturizable],
                          backing: .buffered, defer: false)
-        w.title = "SkyPort"
+        w.title = "Sky for Mac"
         w.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: 1)
         w.center()
 
@@ -514,20 +499,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: 1).cgColor
 
-        let title = NSTextField(labelWithString: "SkyPort 容器")
-        title.font = .systemFont(ofSize: 18, weight: .bold)
-        title.textColor = .white
-        title.frame = NSRect(x: 16, y: H - 42, width: 300, height: 24)
+        let title = NSTextField(labelWithString: "Sky for Mac")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = NSColor(calibratedWhite: 0.85, alpha: 1)
+        title.frame = NSRect(x: 14, y: H - 30, width: 240, height: 18)
         content.addSubview(title)
 
-        let addBtn = NSButton(title: "＋ 新建", target: self, action: #selector(newContainer))
+        let addBtn = NSButton(title: "＋添加", target: self, action: #selector(newContainer))
         addBtn.bezelStyle = .rounded
         addBtn.font = .systemFont(ofSize: 12)
-        addBtn.frame = NSRect(x: W - 86, y: H - 40, width: 70, height: 26)
+        addBtn.frame = NSRect(x: W - 82, y: H - 32, width: 68, height: 22)
         content.addSubview(addBtn)
 
 
-        scroll = NSScrollView(frame: NSRect(x: 12, y: 12, width: W - 24, height: H - 68))
+        scroll = NSScrollView(frame: NSRect(x: 10, y: 8, width: W - 20, height: H - 46))
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -598,15 +583,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func rebuildList() {
         for v in listContainer.subviews { v.removeFromSuperview() }
         rowViews.removeAll()
-        let width = window.frame.width - 24
-        let rowH: CGFloat = 88, gap: CGFloat = 10
+        let width = window.frame.width - 20
+        let rowH: CGFloat = 78, gap: CGFloat = 8
         var y: CGFloat = 0
         for (i, c) in ContainerStore.shared.items.enumerated() {
             let row = ContainerRowView(container: c, index: i, width: width)
-            row.onLaunch = { [weak self] c in self?.launch(c) }
-            row.onKill = { [weak self] c in self?.kill(c) }
-            row.onSettings = { [weak self] c in self?.settings(c) }
-            row.onDelete = { [weak self] c in self?.delete(c) }
+            row.onToggle = { [weak self] c in self?.toggle(c) }
+            row.onMore = { [weak self] c, action in
+                switch action {
+                case "设置": self?.settings(c)
+                case "访问": NSWorkspace.shared.open(URL(fileURLWithPath: c.prefix))
+                case "复制": self?.clone(c)
+                case "删除": self?.delete(c)
+                default: break
+                }
+            }
             row.setRunning(wineserverRunning(c))
             row.frame = NSRect(x: 0, y: y, width: width, height: rowH)
             listContainer.addSubview(row)
@@ -686,10 +677,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "删除")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        dbg("delete: confirmed for \(c.name) \(c.prefix)")
         kill(c)
         DispatchQueue.global().async {
             let dir = (c.prefix as NSString).deletingLastPathComponent
-            try? FileManager.default.removeItem(atPath: dir)
+            // 安全策略：只处置 ~/Documents/SkyPort 下、且不是根目录的容器
+            let safe = dir.hasPrefix(containersRoot + "/") && dir != containersRoot
+            if safe {
+                let trash = containersRoot + "/.trash"
+                try? FileManager.default.createDirectory(atPath: trash, withIntermediateDirectories: true)
+                let stamp = String(Int(Date().timeIntervalSince1970))
+                let dest = trash + "/" + (dir as NSString).lastPathComponent + "-" + stamp
+                try? FileManager.default.moveItem(atPath: dir, toPath: dest)
+            } else {
+                dbg("delete: 拒绝删除非容器目录 \(dir)")
+            }
             DispatchQueue.main.async {
                 ContainerStore.shared.items.removeAll { $0.id == c.id }
                 ContainerStore.shared.save()
@@ -744,6 +746,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.startIMEWatcher(c, rt: rt) }
         } catch {
             showAlert("启动失败", error.localizedDescription)
+        }
+    }
+
+    func toggle(_ c: Container) {
+        if wineserverRunning(c) { kill(c) } else { launch(c) }
+    }
+
+    func clone(_ c: Container, confirm: Bool = true) {
+        if confirm {
+        let alert = NSAlert()
+        alert.messageText = "复制容器「\(c.name)」？"
+        alert.informativeText = "将完整克隆该容器（含游戏与账号数据，占用空间较大）。"
+        alert.addButton(withTitle: "复制")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        let store = ContainerStore.shared
+        var idx = 1
+        let used = Set(store.items.map { $0.name })
+        while used.contains("Sky #\(String(format: "%03d", idx))") { idx += 1 }
+        let newName = "Sky #\(String(format: "%03d", idx)) 副本"
+        let id = UUID().uuidString
+        let prefix = containersRoot + "/" + id + "/prefix"
+        let rec = store.add(name: newName, prefix: prefix)
+        store.update(rec)
+        rebuildList()
+        guard c.prefix.hasPrefix(containersRoot + "/") else {
+            showAlert("无法复制", "旧路径容器请先迁移到 ~/Documents/SkyPort。")
+            return
+        }
+        let srcDir = (c.prefix as NSString).deletingLastPathComponent
+        DispatchQueue.global().async {
+            try? FileManager.default.createDirectory(atPath: containersRoot + "/" + id,
+                                                     withIntermediateDirectories: true)
+            let t = Process()
+            t.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            t.arguments = [srcDir, containersRoot + "/" + id]
+            try? t.run(); t.waitUntilExit()
+            // ditto 会复制为 <id>/<原目录名>，需要整理为 <id>/prefix
+            let inner = containersRoot + "/" + id + "/" + ((srcDir as NSString).lastPathComponent)
+            if exists(inner), !exists(prefix) {
+                try? FileManager.default.moveItem(atPath: inner, toPath: prefix)
+            }
+            if confirm {
+                DispatchQueue.main.async {
+                    self.showAlert("复制完成", "「\(newName)」已创建。")
+                }
+            }
         }
     }
 
@@ -810,8 +860,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "取消")
         let used = Set(store.items.map { $0.name })
         var idx = 1
-        while used.contains("光遇\(idx)") { idx += 1 }
-        let defaultName = "光遇\(idx)"
+        while used.contains("Sky #\(String(format: "%03d", idx))") { idx += 1 }
+        let defaultName = "Sky #\(String(format: "%03d", idx))"
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         field.stringValue = defaultName
         alert.accessoryView = field

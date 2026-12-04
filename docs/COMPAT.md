@@ -117,3 +117,13 @@
 - 运行状态判断：检测 `<prefix>/server-<dev>-<inode>/socket` 是否可连接（Wine 启动脚本会提前退出，不能用进程存活判断）
 - 关闭容器：`wineserver -k` 需要补 `DYLD_FALLBACK_LIBRARY_PATH`（否则 libinotify 加载失败，杀不掉）
 - 自测结果：容器 #0 / #1 均能打开（running=true）、关闭后（running=false）、无残留 Wine 进程；虚拟桌面分辨率档位同样通过
+
+## 2026-12-05 Sky for Mac UI（0.8.x）
+
+- 窗口 600×240、深色、标题 Sky for Mac；标题栏「＋添加」
+- 行布局：缩略图 + 名称（默认 Sky #NNN，可自定义）+ 渲染档位（最高渲染/高等渲染/中等渲染）+ 状态（● 启动中 / ○ 未启动）
+- 操作：启动/停止单按钮切换；「更多」菜单：设置 / 访问（打开容器目录）/ 复制（克隆含游戏数据）/ 删除
+- 安全策略：
+  - 删除改为移动到 `~/Documents/SkyPort/.trash/<id>-<时间戳>`（可恢复），且仅允许处置 `~/Documents/SkyPort` 下的容器
+  - 移除了会删除数据的自测路径（克隆自测曾误删默认容器，导致游戏与登录态丢失）
+- 自测：两个容器均能启动（running=true）并停止（false），目录不被误删
