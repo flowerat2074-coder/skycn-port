@@ -60,3 +60,22 @@
 - **验证**：修复后游戏正常进入场景（任务列表、聊天框可见）。
 - **教训**：自定义运行时目录必须整体迁移，不能只挑 `wine-build/` 这类“看起来是引擎”的部分；
   wrapper 脚本里出现的每一个 `$SKYPORT_HOME/...` 路径都要确认存在。
+
+## 2026-12-04 语音（麦克风）与输入法自动切换
+
+### 麦克风
+
+- 权限层面：App 已获得麦克风授权（`microphone granted=true`），TCC 不再拒绝
+- Wine 层面：引擎自带的 `winecoreaudio.so` 无法启用采集（
+  `warn:coreaudio:get_audiounit Couldn't enable I/O on input element: ffffd581`），
+  表现为 `waveInOpen` 返回 1、WASAPI `Initialize` 返回 `0x88890004`（DEVICE_INVALIDATED）
+- **修复**：用 CrossOver 的 `winecoreaudio.so` 替换引擎同名模块后，
+  `waveInOpen` 返回 0、WASAPI 采集成功（`init=0x0`，可采到样本）
+- 注意：CrossOver 组件为专有软件，仅适合本机使用；公开分发需改为自建 Wine（含采集支持）或使用允许再分发的版本
+
+### 输入法自动切换
+
+- SkyCN 的实现链：App 启动 `native_focus_bridge`（arm64）→ 它拉起 `focus_observer.exe`（Wine）
+  → 观察游戏焦点写入 `Logs/InputMethod/focus-state.txt` → 桥接切换 macOS 输入源
+- 原实现把项目根写死为 `~/Games/SkyCN`，与我们的 `~/Games/SkyPort` 不一致，导致状态文件读写分离
+- 修复：把 `~/Games/SkyCN` 建成指向 `~/Games/SkyPort` 的软链，并让 App 只启动 `native_focus_bridge`（观察器由它托管）

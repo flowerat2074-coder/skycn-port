@@ -22,6 +22,17 @@ sed -e "s|@@VERSION@@|${VERSION}|g" -e "s|@@BUILD@@|$(date +%Y%m%d%H%M)|g" \
 cp "$ROOT/patches/cpu-spoof/skyport_hooks.dll" "$APP/Contents/Resources/" 2>/dev/null || true
 cp "$ROOT/tools/skyport-ctl.exe" "$APP/Contents/Resources/" 2>/dev/null || true
 cp "$ROOT/scripts/diagnose.sh" "$APP/Contents/Resources/" 2>/dev/null || true
+# 麦克风自检探针（mingw 交叉编译）
+if command -v x86_64-w64-mingw32-gcc >/dev/null && [[ -f "$ROOT/tools/micprobe.c" ]]; then
+    x86_64-w64-mingw32-gcc -O2 -o "$APP/Contents/Resources/micprobe.exe" "$ROOT/tools/micprobe.c" -lwinmm 2>/dev/null || true
+fi
+# 输入法桥接组件（本地运行时目录，属第三方，不入库）
+if [[ -d "$SKYPORT_HOME/Logs/InputMethod" ]]; then
+    mkdir -p "$APP/Contents/Resources/InputMethod"
+    for f in focus_observer.exe native_focus_bridge skycn_ime_candidate.dylib; do
+        [[ -f "$SKYPORT_HOME/Logs/InputMethod/$f" ]] && cp "$SKYPORT_HOME/Logs/InputMethod/$f" "$APP/Contents/Resources/InputMethod/"
+    done
+fi
 
 # 把完整运行时打进 App（单文件分发，首次运行自动展开）
 if [[ "${BUNDLE_RUNTIME:-1}" == 1 && -d "$SKYPORT_HOME/Wrapper/SkyCN.app/Contents/SharedSupport/wine" ]]; then

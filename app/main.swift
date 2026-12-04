@@ -4,6 +4,8 @@
 // wrapper + prefix 模板）内置在 App 的 Contents/SharedSupport/Runtime 中，
 // 首次运行自动展开到 ~/Games/SkyPort，之后直接启动网易启动器。
 import Cocoa
+import AVFoundation
+import ApplicationServices
 
 let appHome = ProcessInfo.processInfo.environment["SKYPORT_HOME"]
     ?? (NSHomeDirectory() + "/Games/SkyPort")
@@ -20,6 +22,19 @@ func dbg(_ m: String) {
         h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile()
     } else {
         try? line.write(toFile: f, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - 输入相关（麦克风授权）
+
+func requestMicPermission() {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .notDetermined:
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            dbg("microphone granted=\(granted)")
+        }
+    default:
+        break
     }
 }
 
@@ -54,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusLabels: [String: NSTextField] = [:]
     var logView: NSTextView!
     var launchButton: NSButton!
+    var imeStarted = false
 
     var prefix: String {
         let sky = appHome + "/Wrapper/SkyCN.app/Contents/SharedSupport/prefix"
@@ -110,9 +126,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         diag.frame = NSRect(x: 220, y: y, width: 110, height: 30)
         content.addSubview(diag)
 
+        let micTest = NSButton(title: "麦克风自检", target: self, action: #selector(micSelfTest))
+        micTest.bezelStyle = .rounded
+        micTest.frame = NSRect(x: 340, y: y, width: 130, height: 30)
+        content.addSubview(micTest)
+
         let folder = NSButton(title: "打开项目目录", target: self, action: #selector(openFolder))
         folder.bezelStyle = .rounded
-        folder.frame = NSRect(x: 340, y: y, width: 140, height: 30)
+        folder.frame = NSRect(x: 480, y: y, width: 130, height: 30)
         content.addSubview(folder)
 
         y -= 36
@@ -136,11 +157,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         w.contentView = content
         w.makeKeyAndOrderFront(nil)
+        requestMicPermission()
         window = w
         refreshStatus()
 
         if CommandLine.arguments.contains("--diag") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.exportDiagnostics() }
+        }
+        if CommandLine.arguments.contains("--mictest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.micSelfTest() }
         }
         if CommandLine.arguments.contains("--launch") {
             log("检测到 --launch，自动启动…")
@@ -245,6 +270,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.log("运行时已就绪。")
                 done(true)
             }
+        }
+    }
+
+    // MARK: - 输入法桥接（由 native_focus_bridge 托管 focus_observer）
+
+    func startInputMethodBridge(_ rt: Runtime) {
+        if imeStarted { return }
+        let imDir = appHome + "/Logs/InputMethod"
+        let bundleIM = Bundle.main.bundlePath + "/Contents/Resources/InputMethod"
+        try? FileManager.default.createDirectory(atPath: imDir, withIntermediateDirectories: true)
+        for f in ["focus_observer.exe", "native_focus_bridge", "skycn_ime_candidate.dylib"] {
+            let src = bundleIM + "/" + f
+            let dst = imDir + "/" + f
+            if exists(src) {
+                try? FileManager.default.removeItem(atPath: dst)
+                try? FileManager.default.copyItem(atPath: src, toPath: dst)
+            }
+        }
+        guard exists(imDir + "/native_focus_bridge") else { return }
+        // native_focus_bridge 里写死 ~/Games/SkyCN，指向我们的项目根
+        let legacy = NSHomeDirectory() + "/Games/SkyCN"
+        if !exists(legacy) {
+            try? FileManager.default.createSymbolicLink(atPath: legacy, withDestinationPath: appHome)
+        }
+        let bridge = Process()
+        bridge.executableURL = URL(fileURLWithPath: imDir + "/native_focus_bridge")
+        bridge.currentDirectoryURL = URL(fileURLWithPath: appHome)
+        var env = ProcessInfo.processInfo.environment
+        env["SKYCN_IME_FOCUS_STATE"] = imDir + "/focus-state.txt"
+        env["SKYCN_IME_CANDIDATE_LOG"] = imDir + "/candidate-fix.log"
+        env["SKYCN_IME_CANDIDATE_ENABLED"] = "1"
+        bridge.environment = env
+        bridge.standardOutput = FileHandle.nullDevice
+        bridge.standardError = FileHandle.nullDevice
+        do {
+            try bridge.run()
+            imeStarted = true
+            log("输入法桥接已启动（聊天框自动中英切换）")
+        } catch {
+            log("输入法桥接启动失败：\(error.localizedDescription)")
         }
     }
 
@@ -364,6 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try task.run()
             log("已启动（PID \(task.processIdentifier)）。窗口出现需要几秒。")
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.injectHooks(rt) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.startInputMethodBridge(rt) }
         } catch {
             log("启动失败：\(error.localizedDescription)")
             launchButton.isEnabled = true
@@ -422,6 +488,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 for line in out.split(separator: "\n").suffix(4) { self.log(String(line)) }
                 NSWorkspace.shared.open(URL(fileURLWithPath: appHome + "/Diagnostics"))
+            }
+        }
+    }
+
+    func runProbe(_ name: String, _ outName: String, rt: Runtime) {
+        let probe = Bundle.main.bundlePath + "/Contents/Resources/" + name
+        guard exists(probe) else { return }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: rt.wine)
+        task.arguments = [probe]
+        task.environment = self.runtimeEnvironment(rt)
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return }
+        task.waitUntilExit()
+        let path = self.prefix + "/drive_c/" + outName
+        if let txt = try? String(contentsOfFile: path, encoding: .utf8) {
+            for line in txt.split(separator: "\n") {
+                DispatchQueue.main.async { self.log(String(line)); dbg("probe: " + String(line)) }
+            }
+        }
+    }
+
+    @objc func micSelfTest() {
+        guard let rt = detectRuntime() else { log("找不到运行时"); return }
+        log("正在检测 Wine 麦克风采集…")
+        DispatchQueue.global().async {
+            self.runProbe("micprobe.exe", "micprobe-out.txt", rt: rt)
+            self.runProbe("wasapiprobe.exe", "wasapi-out.txt", rt: rt)
+            DispatchQueue.main.async { self.log("探针结束") }
+        }
+    }
+
+    @objc func micSelfTestOld() {
+        guard let rt = detectRuntime() else { log("找不到运行时"); return }
+        let probe = Bundle.main.bundlePath + "/Contents/Resources/micprobe.exe"
+        guard exists(probe) else { log("缺少麦克风探针"); return }
+        log("正在检测 Wine 麦克风采集…")
+        DispatchQueue.global().async {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: rt.wine)
+            task.arguments = [probe]
+            task.environment = self.runtimeEnvironment(rt)
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = pipe
+            do { try task.run() } catch {
+                DispatchQueue.main.async { self.log("探针启动失败：\(error.localizedDescription)") }
+                return
+            }
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            task.waitUntilExit()
+            var result = out
+            let resultPath = self.prefix + "/drive_c/micprobe-out.txt"
+            if let txt = try? String(contentsOfFile: resultPath, encoding: .utf8), !txt.isEmpty {
+                result = txt
+            }
+            DispatchQueue.main.async {
+                for line in result.split(separator: "\n") {
+                    self.log(String(line)); dbg("micprobe: " + String(line))
+                }
+                self.log("探针结束（exit \(task.terminationStatus)）")
+                dbg("micprobe exit=\(task.terminationStatus)")
             }
         }
     }
