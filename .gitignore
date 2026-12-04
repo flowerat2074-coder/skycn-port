@@ -1,0 +1,22 @@
+# 构建产物与大文件
+build/
+dist/
+*.pkg
+*.dmg
+*.tar.xz
+*.exe
+*.zip
+*.sha256
+
+# Xcode
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
+._*
+
+# 日志与本地状态
+*.log
+logs/
