@@ -92,6 +92,42 @@ func runtimeEnvironment(_ rt: Runtime, winPrefix: String) -> [String: String] {
     return e
 }
 
+import Darwin
+
+/// Unix domain socket 是否真的可连接（用于区分残留套接字文件）
+func unixSocketAlive(_ path: String) -> Bool {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    let cap = MemoryLayout.size(ofValue: addr.sun_path)
+    guard bytes.count < cap else { return false }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        raw.copyBytes(from: bytes)
+    }
+    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let rc = withUnsafePointer(to: &addr) { p -> Int32 in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
+    }
+    return rc == 0
+}
+
+/// 该容器 prefix 是否有活跃的 wineserver（连接其套接字判断，避免残留文件误判）
+func wineserverRunning(_ c: Container) -> Bool {
+    var st = stat()
+    guard stat(c.prefix, &st) == 0 else { return false }
+    let token = String(st.st_ino, radix: 16)
+    let dir = "/tmp/.wine-\(getuid())"
+    guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return false }
+    for f in files where f.hasSuffix("-" + token) {
+        // Wine 11 的 server 目录结构：server-<dev>-<inode>/socket
+        if unixSocketAlive(dir + "/" + f + "/socket") { return true }
+    }
+    return false
+}
+
 // MARK: - 容器
 
 struct Container: Codable {
@@ -99,6 +135,35 @@ struct Container: Codable {
     var name: String
     var prefix: String
     var createdAt: Double
+    var resolution: String? = nil   // native | 2560x1440 | 1920x1080
+}
+
+enum RenderResolution: String, CaseIterable {
+    case native = "native"
+    case qhd = "2560x1440"
+    case fhd = "1920x1080"
+
+    var title: String {
+        switch self {
+        case .native: return "最高（原生 Retina）"
+        case .qhd:    return "高（2560 × 1440）"
+        case .fhd:    return "中（1920 × 1080）"
+        }
+    }
+    var shortTitle: String {
+        switch self {
+        case .native: return "原生 2x"
+        case .qhd:    return "2560×1440"
+        case .fhd:    return "1920×1080"
+        }
+    }
+    var size: (Int, Int)? {
+        switch self {
+        case .native: return nil
+        case .qhd:    return (2560, 1440)
+        case .fhd:    return (1920, 1080)
+        }
+    }
 }
 
 final class ContainerStore {
@@ -267,6 +332,33 @@ func placeholderThumbnail(index: Int, size: NSSize) -> NSImage {
     return img
 }
 
+final class PillButton: NSButton {
+    var fillColor: NSColor = NSColor(calibratedRed: 0.23, green: 0.51, blue: 0.96, alpha: 1)
+    var textColor: NSColor = .white
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = false
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds
+        let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        (isEnabled ? fillColor : fillColor.withAlphaComponent(0.22)).setFill()
+        path.fill()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: isEnabled ? textColor : NSColor.white.withAlphaComponent(0.35)
+        ]
+        let ts = title.size(withAttributes: attrs)
+        title.draw(at: NSPoint(x: (r.width - ts.width) / 2,
+                               y: (r.height - ts.height) / 2),
+                   withAttributes: attrs)
+    }
+}
+
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
@@ -285,10 +377,11 @@ final class ContainerRowView: NSView {
     private let metaLabel = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
     private let thumb = NSImageView()
-    private let launchButton = NSButton()
-    private let killButton = NSButton()
-    private let settingsButton = NSButton()
-    private let deleteButton = NSButton()
+    private let launchButton = PillButton()
+    private let killButton = PillButton()
+    private let settingsButton = PillButton()
+    private let deleteButton = PillButton()
+    private let resLabel = NSTextField(labelWithString: "")
 
     init(container: Container, index: Int, width: CGFloat) {
         self.container = container
@@ -313,7 +406,7 @@ final class ContainerRowView: NSView {
         nameLabel.frame = NSRect(x: 118, y: h - 32, width: width - 360, height: 20)
         addSubview(nameLabel)
 
-        metaLabel.stringValue = "Sikarugir 11.0 · 独立前缀"
+        metaLabel.stringValue = ""
         metaLabel.font = .systemFont(ofSize: 10)
         metaLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1)
         metaLabel.frame = NSRect(x: 118, y: h - 50, width: width - 360, height: 14)
@@ -325,12 +418,19 @@ final class ContainerRowView: NSView {
         statusLabel.frame = NSRect(x: 118, y: 16, width: 120, height: 14)
         addSubview(statusLabel)
 
+        let res = RenderResolution(rawValue: container.resolution ?? "native") ?? .native
+        resLabel.stringValue = res.shortTitle
+        resLabel.font = .systemFont(ofSize: 10, weight: .semibold)
+        resLabel.textColor = NSColor(calibratedRed: 0.45, green: 0.78, blue: 1.0, alpha: 1)
+        resLabel.frame = NSRect(x: 200, y: h - 50, width: 140, height: 14)
+        addSubview(resLabel)
+
         // 右侧按钮：打开 / 关闭 / 设置 / 删除
         let btnW: CGFloat = 50, btnH: CGFloat = 26, gap: CGFloat = 6
         var bx = width - 10 - btnW
         deleteButton.title = "删除"
-        deleteButton.bezelStyle = .rounded
-        deleteButton.font = .systemFont(ofSize: 11)
+        deleteButton.fillColor = NSColor(calibratedRed: 0.85, green: 0.30, blue: 0.32, alpha: 1)
+        deleteButton.textColor = .white
         deleteButton.target = self
         deleteButton.action = #selector(deleteTapped)
         deleteButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
@@ -338,8 +438,8 @@ final class ContainerRowView: NSView {
 
         bx -= btnW + gap
         settingsButton.title = "设置"
-        settingsButton.bezelStyle = .rounded
-        settingsButton.font = .systemFont(ofSize: 11)
+        settingsButton.fillColor = NSColor(calibratedWhite: 0.28, alpha: 1)
+        settingsButton.textColor = .white
         settingsButton.target = self
         settingsButton.action = #selector(settingsTapped)
         settingsButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
@@ -347,8 +447,8 @@ final class ContainerRowView: NSView {
 
         bx -= btnW + gap
         killButton.title = "关闭"
-        killButton.bezelStyle = .rounded
-        killButton.font = .systemFont(ofSize: 11)
+        killButton.fillColor = NSColor(calibratedWhite: 0.24, alpha: 1)
+        killButton.textColor = .white
         killButton.target = self
         killButton.action = #selector(killTapped)
         killButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
@@ -356,8 +456,8 @@ final class ContainerRowView: NSView {
 
         bx -= btnW + gap
         launchButton.title = "打开"
-        launchButton.bezelStyle = .rounded
-        launchButton.font = .systemFont(ofSize: 11)
+        launchButton.fillColor = NSColor(calibratedRed: 0.20, green: 0.52, blue: 0.98, alpha: 1)
+        launchButton.textColor = .white
         launchButton.target = self
         launchButton.action = #selector(launchTapped)
         launchButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
@@ -448,11 +548,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.refreshRunningState()
         }
 
+        if CommandLine.arguments.contains("--selftest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.runSelfTest() }
+        }
         if CommandLine.arguments.contains("--launch") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 if let first = ContainerStore.shared.items.first { self.launch(first) }
             }
         }
+    }
+
+    func runSelfTest() {
+        let all = ContainerStore.shared.items
+        guard !all.isEmpty else { dbg("selftest: 没有容器"); NSApp.terminate(nil); return }
+        var queue = Array(all.prefix(3))
+        func next() {
+            guard let c = queue.first else { dbg("selftest: done"); NSApp.terminate(nil); return }
+            queue.removeFirst()
+            dbg("selftest: 打开容器 \(c.name) prefix=\(c.prefix)")
+            self.launch(c)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 28) {
+                let running = wineserverRunning(c)
+                dbg("selftest: \(c.name) running=\(running)")
+                self.kill(c)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                    dbg("selftest: \(c.name) runningAfterKill=\(wineserverRunning(c))")
+                    next()
+                }
+            }
+        }
+        next()
     }
 
     func buildMenu() {
@@ -482,7 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             row.onKill = { [weak self] c in self?.kill(c) }
             row.onSettings = { [weak self] c in self?.settings(c) }
             row.onDelete = { [weak self] c in self?.delete(c) }
-            row.setRunning(runningTasks[c.id]?.isRunning == true)
+            row.setRunning(wineserverRunning(c))
             row.frame = NSRect(x: 0, y: y, width: width, height: rowH)
             listContainer.addSubview(row)
             rowViews[c.id] = row
@@ -494,7 +619,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func refreshRunningState() {
         for (id, row) in rowViews {
-            row.setRunning(runningTasks[id]?.isRunning == true)
+            guard let c = ContainerStore.shared.items.first(where: { $0.id == id }) else { continue }
+            row.setRunning(wineserverRunning(c))
         }
     }
 
@@ -595,9 +721,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyDPISettings(prefix: c.prefix)
         let logPath = appHome + "/Logs/launcher-\(c.id).log"
         try? FileManager.default.createDirectory(atPath: appHome + "/Logs", withIntermediateDirectories: true)
+        let res = RenderResolution(rawValue: c.resolution ?? "native") ?? .native
         let task = Process()
         task.executableURL = URL(fileURLWithPath: rt.wine)
-        task.arguments = ["FeverGamesLauncher.exe"]
+        if let (w, h) = res.size {
+            let desktop = "SkyPort_" + c.id.prefix(8)
+            task.arguments = ["explorer", "/desktop=\(desktop),\(w)x\(h)",
+                              "C:\\Program Files\\FeverGames\\FeverGamesLauncher.exe"]
+        } else {
+            task.arguments = ["FeverGamesLauncher.exe"]
+        }
         task.currentDirectoryURL = URL(fileURLWithPath: c.prefix + "/drive_c/Program Files/FeverGames")
         task.environment = runtimeEnvironment(rt, winPrefix: c.prefix)
         FileManager.default.createFile(atPath: logPath, contents: nil)
@@ -623,25 +756,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let t = Process()
         t.executableURL = URL(fileURLWithPath: srv)
         t.arguments = ["-k"]
-        t.environment = runtimeEnvironment(rt, winPrefix: c.prefix)
+        var env = runtimeEnvironment(rt, winPrefix: c.prefix)
+        let fw = rt.wrapperApp.map { $0 + "/Contents/Frameworks" } ?? (rt.root + "/Frameworks")
+        env["DYLD_FALLBACK_LIBRARY_PATH"] = [fw, rt.root + "/lib", rt.root + "/lib64",
+                                             "/usr/lib", "/usr/libexec", "/usr/lib/system"]
+            .joined(separator: ":")
+        t.environment = env
         try? t.run()
-        refreshRunningState()
+        t.waitUntilExit()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.refreshRunningState() }
     }
 
     func settings(_ c: Container) {
         let alert = NSAlert()
         alert.messageText = "容器设置"
-        alert.informativeText = "重命名容器，或打开它的数据目录。"
+        alert.informativeText = "修改名称与渲染分辨率（默认最高）。"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "打开目录")
         alert.addButton(withTitle: "取消")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = c.name
-        alert.accessoryView = field
+
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 72))
+        let nameField = NSTextField(frame: NSRect(x: 0, y: 46, width: 280, height: 24))
+        nameField.stringValue = c.name
+        box.addSubview(nameField)
+
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 10, width: 280, height: 26), pullsDown: false)
+        for r in RenderResolution.allCases { popup.addItem(withTitle: r.title) }
+        let current = RenderResolution(rawValue: c.resolution ?? "native") ?? .native
+        popup.selectItem(at: RenderResolution.allCases.firstIndex(of: current) ?? 0)
+        box.addSubview(popup)
+        alert.accessoryView = box
+
         let resp = alert.runModal()
         if resp == .alertFirstButtonReturn {
             var updated = c
-            updated.name = field.stringValue.isEmpty ? c.name : field.stringValue
+            updated.name = nameField.stringValue.isEmpty ? c.name : nameField.stringValue
+            updated.resolution = RenderResolution.allCases[popup.indexOfSelectedItem].rawValue
             ContainerStore.shared.update(updated)
             rebuildList()
         } else if resp == .alertSecondButtonReturn {
@@ -658,11 +808,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "将复制一份干净的 prefix（含启动器，不含游戏），用于多开。"
         alert.addButton(withTitle: "创建")
         alert.addButton(withTitle: "取消")
+        let used = Set(store.items.map { $0.name })
+        var idx = 1
+        while used.contains("光遇\(idx)") { idx += 1 }
+        let defaultName = "光遇\(idx)"
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = "容器 #\(n)"
+        field.stringValue = defaultName
         alert.accessoryView = field
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let name = field.stringValue.isEmpty ? "容器 #\(n)" : field.stringValue
+        let name = field.stringValue.isEmpty ? defaultName : field.stringValue
         let id = UUID().uuidString
         let prefix = containersRoot + "/" + id + "/prefix"
         let c = store.add(name: name, prefix: prefix)

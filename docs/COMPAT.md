@@ -105,3 +105,15 @@
 - 每个容器独立 prefix / wineserver，可多开不同账号
 - 行内操作：打开（启动启动器）、关闭（`wineserver -k` 杀该容器进程）、设置（重命名/打开目录）、删除（二次确认后删除整目录）
 - 新建容器从内置 `prefix-template` 复制（含启动器，不含游戏）
+
+## 2026-12-05 UI/容器 0.7.x
+
+- 窗口 600×400 固定；容器统一在 `~/Documents/SkyPort/<id>/prefix`
+- 三档渲染分辨率（设置内选择，默认最高）：
+  - `native`：原生 Retina（不启用虚拟桌面）
+  - `2560x1440` / `1920x1080`：通过 `wine explorer /desktop=SkyPort_<id>,WxH` 启动
+- 新建容器默认命名 `光遇N`
+- UI：彩色胶囊按钮（打开蓝/关闭灰/设置灰/删除红）、分辨率徽标、渐变占位缩略图
+- 运行状态判断：检测 `<prefix>/server-<dev>-<inode>/socket` 是否可连接（Wine 启动脚本会提前退出，不能用进程存活判断）
+- 关闭容器：`wineserver -k` 需要补 `DYLD_FALLBACK_LIBRARY_PATH`（否则 libinotify 加载失败，杀不掉）
+- 自测结果：容器 #0 / #1 均能打开（running=true）、关闭后（running=false）、无残留 Wine 进程；虚拟桌面分辨率档位同样通过
