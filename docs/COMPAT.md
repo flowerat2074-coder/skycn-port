@@ -79,3 +79,20 @@
   → 观察游戏焦点写入 `Logs/InputMethod/focus-state.txt` → 桥接切换 macOS 输入源
 - 原实现把项目根写死为 `~/Games/SkyCN`，与我们的 `~/Games/SkyPort` 不一致，导致状态文件读写分离
 - 修复：把 `~/Games/SkyCN` 建成指向 `~/Games/SkyPort` 的软链，并让 App 只启动 `native_focus_bridge`（观察器由它托管）
+
+## 2026-12-04 输入法自动中英切换（自研实现，0.6.5）
+
+- 背景：SkyCN 的 `native_focus_bridge` 会主动删除 `focus_observer.exe`、且依赖其自身 App 身份（bundle id），
+  在我们工程里不可用
+- 实测结论：`focus_observer.exe` 是一次性查询工具（无参数跑一次即退出），其输出在
+  `Logs/InputMethod/focus-observer.log`：
+  - `mode=0` 游戏未聚焦
+  - `mode=1` 游戏窗口聚焦
+  - `mode=2` 聊天输入框聚焦（日志里 `focus=<聊天窗口句柄>`）
+- 自研方案：
+  1. 给 `skyport-ctl.exe` 增加常驻命令 `watchfocus <out> <interval_ms>`，在 Wine 内每 250 ms 读取
+     前台窗口 + `GetGUIThreadInfo` 的 `hwndFocus`，仅当进程是 `sky.exe` 时写状态文件
+     （`0/1/2 pid hwnd`）
+  2. App 每 400 ms 读该状态文件，`mode>=2` 时调用 `imeswitch` 切到简体拼音，否则切回 ABC
+- 性能：单进程常驻，不再反复创建 Wine 进程（此前每 1.2 秒启动一次查询进程，会导致启动器 CEF 界面闪烁刷新）
+- 验证：聊天框聚焦自动切中文、离开自动切回英文

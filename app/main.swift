@@ -273,44 +273,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - 输入法桥接（由 native_focus_bridge 托管 focus_observer）
+    // MARK: - 输入法自动切换（常驻轻量查询进程，避免反复唤醒 Wine）
 
-    func startInputMethodBridge(_ rt: Runtime) {
+    var imeWatcher: Process?
+
+    func startInputMethodWatcher(_ rt: Runtime) {
         if imeStarted { return }
-        let imDir = appHome + "/Logs/InputMethod"
-        let bundleIM = Bundle.main.bundlePath + "/Contents/Resources/InputMethod"
-        try? FileManager.default.createDirectory(atPath: imDir, withIntermediateDirectories: true)
-        for f in ["focus_observer.exe", "native_focus_bridge", "skycn_ime_candidate.dylib"] {
-            let src = bundleIM + "/" + f
-            let dst = imDir + "/" + f
-            if exists(src) {
-                try? FileManager.default.removeItem(atPath: dst)
-                try? FileManager.default.copyItem(atPath: src, toPath: dst)
-            }
+        imeStarted = true
+        // 把控制工具放进 prefix，启动常驻的焦点查询进程
+        let ctlSrc = Bundle.main.bundlePath + "/Contents/Resources/skyport-ctl.exe"
+        let ctlDst = prefix + "/drive_c/skyport-ctl.exe"
+        if exists(ctlSrc) {
+            try? FileManager.default.removeItem(atPath: ctlDst)
+            try? FileManager.default.copyItem(atPath: ctlSrc, toPath: ctlDst)
         }
-        guard exists(imDir + "/native_focus_bridge") else { return }
-        // native_focus_bridge 里写死 ~/Games/SkyCN，指向我们的项目根
-        let legacy = NSHomeDirectory() + "/Games/SkyCN"
-        if !exists(legacy) {
-            try? FileManager.default.createSymbolicLink(atPath: legacy, withDestinationPath: appHome)
+        guard exists(ctlDst) else { dbg("IME: 缺少 skyport-ctl.exe"); return }
+        let w = Process()
+        w.executableURL = URL(fileURLWithPath: rt.wine)
+        w.arguments = ["C:\\skyport-ctl.exe", "watchfocus", "C:\\skyport-focus.txt", "250"]
+        w.environment = runtimeEnvironment(rt)
+        w.standardOutput = FileHandle.nullDevice
+        w.standardError = FileHandle.nullDevice
+        do { try w.run(); imeWatcher = w } catch { dbg("IME: 焦点查询进程启动失败") ; return }
+        dbg("IME: watchfocus started pid=\(w.processIdentifier)")
+        Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.readFocusState()
         }
-        let bridge = Process()
-        bridge.executableURL = URL(fileURLWithPath: imDir + "/native_focus_bridge")
-        bridge.currentDirectoryURL = URL(fileURLWithPath: appHome)
-        var env = ProcessInfo.processInfo.environment
-        env["SKYCN_IME_FOCUS_STATE"] = imDir + "/focus-state.txt"
-        env["SKYCN_IME_CANDIDATE_LOG"] = imDir + "/candidate-fix.log"
-        env["SKYCN_IME_CANDIDATE_ENABLED"] = "1"
-        bridge.environment = env
-        bridge.standardOutput = FileHandle.nullDevice
-        bridge.standardError = FileHandle.nullDevice
-        do {
-            try bridge.run()
-            imeStarted = true
-            log("输入法桥接已启动（聊天框自动中英切换）")
-        } catch {
-            log("输入法桥接启动失败：\(error.localizedDescription)")
-        }
+        log("输入法焦点监听已启动（聊天框自动中英切换）")
+    }
+
+    var lastFocusMode = -1
+
+    func readFocusState() {
+        let path = prefix + "/drive_c/skyport-focus.txt"
+        guard let txt = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+        let parts = txt.split(separator: " ")
+        guard let first = parts.first, let mode = Int(first) else { return }
+        guard mode != lastFocusMode else { return }
+        lastFocusMode = mode
+        let chat = (mode >= 2)
+        switchInputSource(chinese: chat)
+        dbg("IME: mode=\(mode) chat=\(chat)")
+        log(chat ? "聊天框已聚焦 → 切换到中文" : "离开聊天框 → 切换到英文")
+    }
+
+    func switchInputSource(chinese: Bool) {
+        let tool = Bundle.main.bundlePath + "/Contents/Resources/imeswitch"
+        guard exists(tool) else { dbg("IME: imeswitch 缺失"); return }
+        let t = Process()
+        t.executableURL = URL(fileURLWithPath: tool)
+        t.arguments = [chinese ? "com.apple.inputmethod.SCIM.ITABC" : "com.apple.keylayout.ABC"]
+        try? t.run()
+        t.waitUntilExit()
     }
 
     // MARK: - 运行时环境
@@ -429,7 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try task.run()
             log("已启动（PID \(task.processIdentifier)）。窗口出现需要几秒。")
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.injectHooks(rt) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.startInputMethodBridge(rt) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.startInputMethodWatcher(rt) }
         } catch {
             log("启动失败：\(error.localizedDescription)")
             launchButton.isEnabled = true
@@ -557,6 +571,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openFolder() {
         NSWorkspace.shared.open(URL(fileURLWithPath: appHome))
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        imeWatcher?.terminate()
     }
 }
 
