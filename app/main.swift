@@ -8,6 +8,8 @@ import AVFoundation
 let appHome = ProcessInfo.processInfo.environment["SKYPORT_HOME"]
     ?? (NSHomeDirectory() + "/Games/SkyPort")
 
+let containersRoot = NSHomeDirectory() + "/Documents/SkyPort"
+
 func envPath(_ rel: String) -> String { appHome + "/" + rel }
 func exists(_ p: String) -> Bool { FileManager.default.fileExists(atPath: p) }
 
@@ -131,6 +133,7 @@ final class ContainerStore {
            let list = try? JSONDecoder().decode([Container].self, from: data), !list.isEmpty {
             items = list
             adoptOrphans()
+            migrateToDocuments()
             return
         }
 
@@ -152,8 +155,45 @@ final class ContainerStore {
         }
         items = migrated
         adoptOrphans()
+        migrateToDocuments()
         save()
         dbg("containers migrated: \(items.count)")
+    }
+
+    /// 把容器统一迁移到 ~/Documents/SkyPort/<id>/prefix
+    private func migrateToDocuments() {
+        try? FileManager.default.createDirectory(atPath: containersRoot, withIntermediateDirectories: true)
+        var changed = false
+        for i in items.indices {
+            let c = items[i]
+            if c.prefix.hasPrefix(containersRoot + "/") { continue }
+            guard exists(c.prefix) else { continue }
+            let targetDir = containersRoot + "/" + c.id
+            let targetPrefix = targetDir + "/prefix"
+            if exists(targetPrefix) { continue }
+            try? FileManager.default.createDirectory(atPath: targetDir, withIntermediateDirectories: true)
+            var moved = false
+            do {
+                try FileManager.default.moveItem(atPath: c.prefix, toPath: targetPrefix)
+                moved = true
+            } catch {
+                // 跨卷回退：复制后删除
+                let t = Process()
+                t.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                t.arguments = [c.prefix, targetPrefix]
+                try? t.run(); t.waitUntilExit()
+                if exists(targetPrefix) {
+                    try? FileManager.default.removeItem(atPath: c.prefix)
+                    moved = true
+                }
+            }
+            if moved {
+                items[i].prefix = targetPrefix
+                changed = true
+                dbg("migrate container \(c.name) -> \(targetPrefix)")
+            }
+        }
+        if changed { save() }
     }
 
     private func adoptOrphans() {
@@ -239,6 +279,7 @@ final class ContainerRowView: NSView {
     var onLaunch: ((Container) -> Void)?
     var onKill: ((Container) -> Void)?
     var onSettings: ((Container) -> Void)?
+    var onDelete: ((Container) -> Void)?
 
     private let nameLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
@@ -247,63 +288,76 @@ final class ContainerRowView: NSView {
     private let launchButton = NSButton()
     private let killButton = NSButton()
     private let settingsButton = NSButton()
+    private let deleteButton = NSButton()
 
     init(container: Container, index: Int, width: CGFloat) {
         self.container = container
         self.index = index
-        let h: CGFloat = 104
+        let h: CGFloat = 88
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: h))
         wantsLayer = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1).cgColor
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = 10
 
-        thumb.image = placeholderThumbnail(index: index, size: NSSize(width: 132, height: 74))
-        thumb.frame = NSRect(x: 16, y: 15, width: 132, height: 74)
+        thumb.image = placeholderThumbnail(index: index, size: NSSize(width: 96, height: 54))
+        thumb.frame = NSRect(x: 10, y: 17, width: 96, height: 54)
         thumb.imageScaling = .scaleAxesIndependently
         thumb.wantsLayer = true
-        thumb.layer?.cornerRadius = 9
+        thumb.layer?.cornerRadius = 8
         thumb.layer?.masksToBounds = true
         addSubview(thumb)
 
         nameLabel.stringValue = container.name
-        nameLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+        nameLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         nameLabel.textColor = .white
-        nameLabel.frame = NSRect(x: 164, y: h - 38, width: width - 480, height: 22)
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.frame = NSRect(x: 118, y: h - 32, width: width - 360, height: 20)
         addSubview(nameLabel)
 
-        metaLabel.stringValue = "Sikarugir 11.0   ·   3600 × 2250   ·   多开容器"
-        metaLabel.font = .systemFont(ofSize: 11)
-        metaLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1)
-        metaLabel.frame = NSRect(x: 164, y: h - 62, width: width - 480, height: 16)
+        metaLabel.stringValue = "Sikarugir 11.0 · 独立前缀"
+        metaLabel.font = .systemFont(ofSize: 10)
+        metaLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+        metaLabel.frame = NSRect(x: 118, y: h - 50, width: width - 360, height: 14)
         addSubview(metaLabel)
 
         statusLabel.stringValue = "未运行"
-        statusLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        statusLabel.font = .systemFont(ofSize: 10, weight: .medium)
         statusLabel.textColor = NSColor(calibratedWhite: 0.7, alpha: 1)
-        statusLabel.frame = NSRect(x: 164, y: 16, width: 200, height: 16)
+        statusLabel.frame = NSRect(x: 118, y: 16, width: 120, height: 14)
         addSubview(statusLabel)
 
-        let btnW: CGFloat = 66, btnH: CGFloat = 30
-        var bx = width - 16 - btnW
+        // 右侧按钮：打开 / 关闭 / 设置 / 删除
+        let btnW: CGFloat = 50, btnH: CGFloat = 26, gap: CGFloat = 6
+        var bx = width - 10 - btnW
+        deleteButton.title = "删除"
+        deleteButton.bezelStyle = .rounded
+        deleteButton.font = .systemFont(ofSize: 11)
+        deleteButton.target = self
+        deleteButton.action = #selector(deleteTapped)
+        deleteButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
+        addSubview(deleteButton)
+
+        bx -= btnW + gap
         settingsButton.title = "设置"
         settingsButton.bezelStyle = .rounded
+        settingsButton.font = .systemFont(ofSize: 11)
         settingsButton.target = self
         settingsButton.action = #selector(settingsTapped)
         settingsButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
         addSubview(settingsButton)
 
-        bx -= btnW + 8
+        bx -= btnW + gap
         killButton.title = "关闭"
         killButton.bezelStyle = .rounded
+        killButton.font = .systemFont(ofSize: 11)
         killButton.target = self
         killButton.action = #selector(killTapped)
         killButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
         addSubview(killButton)
 
-        bx -= btnW + 8
+        bx -= btnW + gap
         launchButton.title = "打开"
         launchButton.bezelStyle = .rounded
-        launchButton.keyEquivalent = ""
+        launchButton.font = .systemFont(ofSize: 11)
         launchButton.target = self
         launchButton.action = #selector(launchTapped)
         launchButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
@@ -313,8 +367,8 @@ final class ContainerRowView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: 0.12, alpha: 1).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).fill()
+        NSColor(calibratedWhite: 0.13, alpha: 1).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
     }
 
     func setRunning(_ running: Bool) {
@@ -329,6 +383,7 @@ final class ContainerRowView: NSView {
     @objc func launchTapped() { onLaunch?(container) }
     @objc func killTapped() { onKill?(container) }
     @objc func settingsTapped() { onSettings?(container) }
+    @objc func deleteTapped() { onDelete?(container) }
 }
 
 // MARK: - 主控制器
@@ -347,7 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildMenu()
         requestMicPermission()
 
-        let W: CGFloat = 980, H: CGFloat = 640
+        let W: CGFloat = 600, H: CGFloat = 400
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H),
                          styleMask: [.titled, .closable, .miniaturizable],
                          backing: .buffered, defer: false)
@@ -360,24 +415,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         content.layer?.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: 1).cgColor
 
         let title = NSTextField(labelWithString: "SkyPort 容器")
-        title.font = .systemFont(ofSize: 24, weight: .bold)
+        title.font = .systemFont(ofSize: 18, weight: .bold)
         title.textColor = .white
-        title.frame = NSRect(x: 24, y: H - 58, width: 400, height: 30)
+        title.frame = NSRect(x: 16, y: H - 42, width: 300, height: 24)
         content.addSubview(title)
 
-        let subtitle = NSTextField(labelWithString: "每个容器是独立的 Wine 前缀，可同时登录不同账号")
-        subtitle.font = .systemFont(ofSize: 12)
-        subtitle.textColor = NSColor(calibratedWhite: 0.6, alpha: 1)
-        subtitle.frame = NSRect(x: 24, y: H - 82, width: 600, height: 18)
-        content.addSubview(subtitle)
-
-        let addBtn = NSButton(title: "＋ 新建容器", target: self, action: #selector(newContainer))
+        let addBtn = NSButton(title: "＋ 新建", target: self, action: #selector(newContainer))
         addBtn.bezelStyle = .rounded
-        addBtn.frame = NSRect(x: W - 140, y: H - 62, width: 120, height: 32)
+        addBtn.font = .systemFont(ofSize: 12)
+        addBtn.frame = NSRect(x: W - 86, y: H - 40, width: 70, height: 26)
         content.addSubview(addBtn)
 
 
-        scroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: W - 40, height: H - 120))
+        scroll = NSScrollView(frame: NSRect(x: 12, y: 12, width: W - 24, height: H - 68))
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -423,14 +473,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func rebuildList() {
         for v in listContainer.subviews { v.removeFromSuperview() }
         rowViews.removeAll()
-        let width = window.frame.width - 40
-        let rowH: CGFloat = 104, gap: CGFloat = 12
+        let width = window.frame.width - 24
+        let rowH: CGFloat = 88, gap: CGFloat = 10
         var y: CGFloat = 0
         for (i, c) in ContainerStore.shared.items.enumerated() {
             let row = ContainerRowView(container: c, index: i, width: width)
             row.onLaunch = { [weak self] c in self?.launch(c) }
             row.onKill = { [weak self] c in self?.kill(c) }
             row.onSettings = { [weak self] c in self?.settings(c) }
+            row.onDelete = { [weak self] c in self?.delete(c) }
             row.setRunning(runningTasks[c.id]?.isRunning == true)
             row.frame = NSRect(x: 0, y: y, width: width, height: rowH)
             listContainer.addSubview(row)
@@ -449,12 +500,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: 动作
 
-    func launch(_ c: Container) {
-        guard let rt = detectRuntime() else { showAlert("运行时缺失", "请先让 SkyPort 展开运行时"); return }
-        if runningTasks[c.id]?.isRunning == true { return }
-        guard exists(c.prefix + "/drive_c/Program Files/FeverGames/FeverGamesLauncher.exe") else {
-            showAlert("容器未就绪", "这个容器还没有安装网易发烧启动器。"); return
+    /// 首次运行：把 App 内置运行时展开到 ~/Games/SkyPort（引擎 / wrapper / 补丁 / prefix 模板）
+    func ensureRuntimeExpanded(_ done: @escaping (Bool) -> Void) {
+        if detectRuntime() != nil { done(true); return }
+        guard let R = bundledRuntime() else { done(false); return }
+        dbg("expanding bundled runtime from \(R)")
+        DispatchQueue.global().async {
+            func copyItem(_ src: String, _ dst: String) {
+                try? FileManager.default.createDirectory(
+                    atPath: (dst as NSString).deletingLastPathComponent,
+                    withIntermediateDirectories: true)
+                let t = Process()
+                t.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                t.arguments = [src, dst]
+                try? t.run(); t.waitUntilExit()
+            }
+            copyItem(R + "/Diagnostics/wine-build/engine-socketbuf",
+                     appHome + "/Diagnostics/wine-build/engine-socketbuf")
+            copyItem(R + "/Wrapper/SkyCN.app", appHome + "/Wrapper/SkyCN.app")
+            copyItem(R + "/Patches", appHome + "/Patches")
+            copyItem(R + "/prefix-template",
+                     appHome + "/Wrapper/SkyCN.app/Contents/SharedSupport/prefix-template")
+            DispatchQueue.main.async { done(detectRuntime() != nil) }
         }
+    }
+
+    /// 确保容器 prefix 存在（从模板复制）
+    @discardableResult
+    func ensureContainerPrefix(_ c: Container) -> Bool {
+        if exists(c.prefix + "/drive_c/Program Files/FeverGames/FeverGamesLauncher.exe") { return true }
+        var template = appHome + "/Wrapper/SkyCN.app/Contents/SharedSupport/prefix-template"
+        if !exists(template), let R = bundledRuntime() { template = R + "/prefix-template" }
+        guard exists(template) else { return false }
+        dbg("creating container prefix from template: \(c.prefix)")
+        try? FileManager.default.createDirectory(atPath: (c.prefix as NSString).deletingLastPathComponent,
+                                                 withIntermediateDirectories: true)
+        let t = Process()
+        t.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        t.arguments = [template, c.prefix]
+        try? t.run(); t.waitUntilExit()
+        let users = c.prefix + "/drive_c/users"
+        let me = NSUserName()
+        if !exists(users + "/" + me), exists(users + "/Sikarugir") {
+            try? FileManager.default.createSymbolicLink(atPath: users + "/" + me,
+                                                        withDestinationPath: "Sikarugir")
+        }
+        if !exists(c.prefix + "/dosdevices/z:") {
+            try? FileManager.default.createSymbolicLink(atPath: c.prefix + "/dosdevices/z:",
+                                                        withDestinationPath: "/")
+        }
+        return exists(c.prefix + "/drive_c/Program Files/FeverGames/FeverGamesLauncher.exe")
+    }
+
+    func delete(_ c: Container) {
+        let alert = NSAlert()
+        alert.messageText = "删除容器「\(c.name)」？"
+        alert.informativeText = "将停止该容器进程并删除它的全部数据（含游戏与登录态），不可恢复。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "删除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        kill(c)
+        DispatchQueue.global().async {
+            let dir = (c.prefix as NSString).deletingLastPathComponent
+            try? FileManager.default.removeItem(atPath: dir)
+            DispatchQueue.main.async {
+                ContainerStore.shared.items.removeAll { $0.id == c.id }
+                ContainerStore.shared.save()
+                self.rowViews[c.id]?.removeFromSuperview()
+                self.rowViews[c.id] = nil
+                self.runningTasks[c.id] = nil
+                self.imeWatchers[c.id]?.terminate()
+                self.imeWatchers[c.id] = nil
+                self.rebuildList()
+            }
+        }
+    }
+
+    func launch(_ c: Container) {
+        ensureRuntimeExpanded { ok in
+            guard ok, let rt = detectRuntime() else {
+                self.showAlert("运行时缺失", "运行时展开失败，请检查 App 内置资源。"); return
+            }
+            if self.runningTasks[c.id]?.isRunning == true { return }
+            guard self.ensureContainerPrefix(c) else {
+                self.showAlert("容器未就绪", "容器 prefix 创建失败（缺少模板）。"); return
+            }
+            self.startLauncher(c, rt: rt)
+        }
+    }
+
+    func startLauncher(_ c: Container, rt: Runtime) {
         ensureSupportLibs(rt)
         applyDPISettings(prefix: c.prefix)
         let logPath = appHome + "/Logs/launcher-\(c.id).log"
@@ -528,12 +664,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let name = field.stringValue.isEmpty ? "容器 #\(n)" : field.stringValue
         let id = UUID().uuidString
-        let prefix = appHome + "/Containers/" + id + "/prefix"
+        let prefix = containersRoot + "/" + id + "/prefix"
         let c = store.add(name: name, prefix: prefix)
         rebuildList()
         DispatchQueue.global().async {
             let src = (bundledRuntime() ?? "") + "/prefix-template"
-            try? FileManager.default.createDirectory(atPath: appHome + "/Containers/" + id,
+            try? FileManager.default.createDirectory(atPath: containersRoot + "/" + id,
                                                      withIntermediateDirectories: true)
             if exists(src) {
                 let t = Process()
