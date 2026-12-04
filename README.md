@@ -4,6 +4,8 @@
 
 SkyPort 不修改游戏或启动器的任何文件，全部兼容性工作集中在 Wine 运行时配置与 macOS 原生外壳中。
 
+![SkyPort 主界面](docs/screenshots/app-main.png)
+
 ## 功能
 
 - 一键启动网易发烧启动器，支持账号登录、游戏下载与更新
