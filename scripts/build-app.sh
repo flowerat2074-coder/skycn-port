@@ -16,6 +16,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/SkyPort"
 chmod +x "$APP/Contents/MacOS/SkyPort"
 
+cp "$ROOT/wrapper/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns" 2>/dev/null || true
+
 sed -e "s|@@VERSION@@|${VERSION}|g" -e "s|@@BUILD@@|$(date +%Y%m%d%H%M)|g" \
     "$ROOT/wrapper/Info.plist.template" > "$APP/Contents/Info.plist"
 

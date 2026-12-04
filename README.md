@@ -3,6 +3,7 @@
 在 Apple Silicon Mac 上运行 **网易发烧（FeverGames）启动器** 与 **《光·遇》国服** 的兼容层封装。
 
 SkyPort 不修改游戏或启动器的任何文件，全部兼容性工作集中在 Wine 运行时配置与 macOS 原生外壳中。
+界面保持极简：只有「启动」与「关闭」两个按钮。
 
 ![SkyPort 主界面](docs/screenshots/app-main.png)
 
