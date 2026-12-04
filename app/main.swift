@@ -301,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let W: CGFloat = 980, H: CGFloat = 640
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H),
-                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                         styleMask: [.titled, .closable, .miniaturizable],
                          backing: .buffered, defer: false)
         w.title = "SkyPort"
         w.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: 1)
@@ -325,13 +325,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let addBtn = NSButton(title: "＋ 新建容器", target: self, action: #selector(newContainer))
         addBtn.bezelStyle = .rounded
-        addBtn.frame = NSRect(x: W - 260, y: H - 62, width: 120, height: 32)
+        addBtn.frame = NSRect(x: W - 140, y: H - 62, width: 120, height: 32)
         content.addSubview(addBtn)
 
-        let micBtn = NSButton(title: "麦克风自检", target: self, action: #selector(micSelfTest))
-        micBtn.bezelStyle = .rounded
-        micBtn.frame = NSRect(x: W - 136, y: H - 62, width: 112, height: 32)
-        content.addSubview(micBtn)
 
         scroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: W - 40, height: H - 120))
         scroll.hasVerticalScroller = true
@@ -343,6 +339,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         content.addSubview(scroll)
 
         w.contentView = content
+        w.standardWindowButton(.zoomButton)?.isEnabled = false
+        w.standardWindowButton(.zoomButton)?.isHidden = true
         w.makeKeyAndOrderFront(nil)
         window = w
 
@@ -597,26 +595,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         default: break
         }
-    }
-
-    @objc func micSelfTest() {
-        guard let rt = detectRuntime(),
-              let c = ContainerStore.shared.items.first else { return }
-        let mic = Bundle.main.bundlePath + "/Contents/Resources/micprobe.exe"
-        let wasapi = Bundle.main.bundlePath + "/Contents/Resources/wasapiprobe.exe"
-        for (probe, out) in [(mic, "micprobe-out.txt"), (wasapi, "wasapi-out.txt")] {
-            guard exists(probe) else { continue }
-            let t = Process()
-            t.executableURL = URL(fileURLWithPath: rt.wine)
-            t.arguments = [probe]
-            t.environment = runtimeEnvironment(rt, winPrefix: c.prefix)
-            t.standardOutput = FileHandle.nullDevice
-            t.standardError = FileHandle.nullDevice
-            try? t.run(); t.waitUntilExit()
-            let txt = (try? String(contentsOfFile: c.prefix + "/drive_c/" + out, encoding: .utf8)) ?? ""
-            dbg("probe \(out):\n\(txt)")
-        }
-        showAlert("麦克风自检完成", "结果已写入日志：~/Games/SkyPort/Logs/app-startup.log")
     }
 
     func showAlert(_ title: String, _ text: String) {

@@ -26,11 +26,6 @@ cp "$ROOT/scripts/diagnose.sh" "$APP/Contents/Resources/" 2>/dev/null || true
 if command -v swiftc >/dev/null && [[ -f "$ROOT/tools/imeswitch.swift" ]]; then
     swiftc -O -o "$APP/Contents/Resources/imeswitch" "$ROOT/tools/imeswitch.swift" -framework Carbon 2>/dev/null || true
 fi
-# 麦克风自检探针（mingw 交叉编译）
-if command -v x86_64-w64-mingw32-gcc >/dev/null && [[ -f "$ROOT/tools/micprobe.c" ]]; then
-    x86_64-w64-mingw32-gcc -O2 -o "$APP/Contents/Resources/micprobe.exe" "$ROOT/tools/micprobe.c" -lwinmm 2>/dev/null || true
-    x86_64-w64-mingw32-gcc -O2 -o "$APP/Contents/Resources/wasapiprobe.exe" "$ROOT/tools/wasapiprobe.c" -lole32 -luuid -lmmdevapi 2>/dev/null || true
-fi
 # 输入法桥接组件（本地运行时目录，属第三方，不入库）
 if [[ -d "$SKYPORT_HOME/Logs/InputMethod" ]]; then
     mkdir -p "$APP/Contents/Resources/InputMethod"
