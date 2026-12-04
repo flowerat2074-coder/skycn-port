@@ -204,6 +204,53 @@ int main(int argc, char **argv)
         return inject_dll(dll, proc);
     }
 
+    if (_stricmp(argv[1], "watchfocus") == 0) {
+        const char *out = (argc >= 3) ? argv[2] : "C:\\skyport-focus.txt";
+        int interval = (argc >= 4) ? atoi(argv[3]) : 250;
+        if (interval < 50) interval = 50;
+        for (;;) {
+            HWND fg = GetForegroundWindow();
+            DWORD pid = 0;
+            int mode = 0;
+            unsigned long long focus = 0;
+            if (fg) {
+                DWORD tid = GetWindowThreadProcessId(fg, &pid);
+                char exe[MAX_PATH] = {0};
+                int isSky = 0;
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (hp) {
+                    DWORD sz = sizeof exe;
+                    if (QueryFullProcessImageNameA(hp, 0, exe, &sz)) {
+                        char low[MAX_PATH];
+                        lstrcpynA(low, exe, MAX_PATH);
+                        CharLowerA(low);
+                        if (strstr(low, "\\sky.exe") || strstr(low, "sky.exe")) isSky = 1;
+                    }
+                    CloseHandle(hp);
+                }
+                if (isSky) {
+                    GUITHREADINFO gti;
+                    ZeroMemory(&gti, sizeof gti);
+                    gti.cbSize = sizeof gti;
+                    HWND focused = NULL;
+                    if (GetGUIThreadInfo(tid, &gti)) focused = gti.hwndFocus;
+                    if (focused && focused != fg) { mode = 2; focus = (unsigned long long)(ULONG_PTR)focused; }
+                    else { mode = 1; focus = (unsigned long long)(ULONG_PTR)fg; }
+                }
+            }
+            char tmp[MAX_PATH];
+            lstrcpynA(tmp, out, MAX_PATH);
+            lstrcatA(tmp, ".tmp");
+            FILE *f = fopen(tmp, "w");
+            if (f) {
+                fprintf(f, "%d %lu %llu 0\n", mode, (unsigned long)pid, focus);
+                fclose(f);
+                MoveFileExA(tmp, out, MOVEFILE_REPLACE_EXISTING);
+            }
+            Sleep(interval);
+        }
+    }
+
     HWND hwnd = target();
     if (!hwnd) {
         fprintf(stderr, "window not found\n");
