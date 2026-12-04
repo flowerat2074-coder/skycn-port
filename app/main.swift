@@ -216,6 +216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             try? FileManager.default.createDirectory(atPath: engine, withIntermediateDirectories: true)
             copy(R + "/Diagnostics/wine-build/engine-socketbuf", engine)
+            if exists(R + "/Diagnostics/gpu-spoof") {
+                copy(R + "/Diagnostics/gpu-spoof", envPath("Diagnostics/gpu-spoof"))
+            }
             try? FileManager.default.createDirectory(atPath: wrapper, withIntermediateDirectories: true)
             copy(R + "/Wrapper/SkyCN.app", wrapper)
             try? FileManager.default.createDirectory(atPath: envPath("Patches"), withIntermediateDirectories: true)
