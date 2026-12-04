@@ -29,6 +29,10 @@ if [[ "${BUNDLE_RUNTIME:-1}" == 1 && -d "$SKYPORT_HOME/Wrapper/SkyCN.app/Content
     mkdir -p "$RT/Diagnostics/wine-build" "$RT/Wrapper"
     ditto "$SKYPORT_HOME/Diagnostics/wine-build/engine-socketbuf" \
           "$RT/Diagnostics/wine-build/engine-socketbuf"
+    # Vulkan 层：wrapper 脚本会强制加载，缺失会导致游戏报“设备无法支持”
+    if [[ -d "$SKYPORT_HOME/Diagnostics/gpu-spoof" ]]; then
+        ditto "$SKYPORT_HOME/Diagnostics/gpu-spoof" "$RT/Diagnostics/gpu-spoof"
+    fi
     rsync -a --exclude 'Contents/SharedSupport/prefix' \
           "$SKYPORT_HOME/Wrapper/SkyCN.app/" "$RT/Wrapper/SkyCN.app/"
     rsync -a "$SKYPORT_HOME/Patches/" "$RT/Patches/" 2>/dev/null || true

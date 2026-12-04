@@ -45,3 +45,18 @@
 - 该运行时的 prefix 把 Windows 用户目录映射到 macOS 家目录（部分安装配置下为符号链接），
   **任何清理脚本都必须先判断 `-L`，禁止对 prefix 内的 Desktop/Documents/Downloads 等目录做递归删除**
 - 运行时升级走「替换 App」即可；游戏与账号数据始终在 `~/Games/SkyPort/Wrapper/SkyCN.app/Contents/SharedSupport/prefix`
+
+## 2026-12-04 游戏报「当前设备无法支持《光·遇》运行」的根因与修复
+
+- **现象**：点击「开始游戏」后弹出 Windows 对话框「警告！当前设备无法支持《光·遇》运行。」
+- **根因**：运行时 wrapper 的入口脚本强制设置
+  `VK_INSTANCE_LAYERS=VK_LAYER_SKYCN_vk_create_trace` 与
+  `VK_LAYER_PATH=$SKYPORT_HOME/Diagnostics/gpu-spoof/layers`；
+  重建运行时目录时漏掉了 `Diagnostics/gpu-spoof/`，导致 `vkCreateInstance` 因层缺失失败，
+  游戏在设备检测阶段判定为不支持。
+- **修复**：把 `Diagnostics/gpu-spoof/`（`layers/VK_LAYER_SKYCN_vk_create_trace.json` 与
+  `libskycn_vk_create_trace.dylib`）放回运行时；
+  并把它纳入打包流程（`scripts/build-app.sh`）与首次运行展开逻辑（`app/main.swift`）。
+- **验证**：修复后游戏正常进入场景（任务列表、聊天框可见）。
+- **教训**：自定义运行时目录必须整体迁移，不能只挑 `wine-build/` 这类“看起来是引擎”的部分；
+  wrapper 脚本里出现的每一个 `$SKYPORT_HOME/...` 路径都要确认存在。
