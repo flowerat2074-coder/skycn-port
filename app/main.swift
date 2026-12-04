@@ -121,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         main.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 SkyPort",
-                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+                        action: #selector(showAbout), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "导出诊断", action: #selector(exportDiagnostics), keyEquivalent: "d")
         appMenu.addItem(withTitle: "打开项目目录", action: #selector(openFolder), keyEquivalent: "")
@@ -151,8 +151,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func doClose() {
+        // 只关闭 Wine 容器（启动器/游戏进程），App 保持运行
         stopWine()
-        NSApp.terminate(nil)
+        launchButton.isEnabled = true
+        closeButton.isEnabled = false
+        dbg("container stopped")
     }
 
     func stopWine() {
@@ -398,6 +401,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? task.run()
         task.waitUntilExit()
         NSWorkspace.shared.open(URL(fileURLWithPath: appHome + "/Diagnostics"))
+    }
+
+    @objc func showAbout() {
+        let alert = NSAlert()
+        alert.messageText = "SkyPort"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        alert.informativeText = """
+        版本 \(version)
+
+        在 Apple Silicon Mac 上运行网易发烧（FeverGames）启动器与《光·遇》国服的兼容层封装。
+
+        GitHub：
+        https://github.com/flowerat2074-coder/skycn-port
+
+        声明：
+        · 非官方项目，与网易、thatgamecompany 无任何关联
+        · 不修改游戏或启动器文件，不分发游戏内容
+        · 不收集、不上传任何账号或使用数据
+        · 仅供在自有设备上运行已合法获取的游戏
+        · 内置运行时遵循其各自开源许可证，详见仓库 NOTICE.md
+        """
+        alert.addButton(withTitle: "打开 GitHub")
+        alert.addButton(withTitle: "好")
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(string: "https://github.com/flowerat2074-coder/skycn-port")!)
+        }
     }
 
     @objc func openFolder() {

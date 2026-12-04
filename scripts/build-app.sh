@@ -48,10 +48,16 @@ if [[ "${BUNDLE_RUNTIME:-1}" == 1 && -d "$SKYPORT_HOME/Wrapper/SkyCN.app/Content
     fi
     rsync -a --exclude 'Contents/SharedSupport/prefix' \
           "$SKYPORT_HOME/Wrapper/SkyCN.app/" "$RT/Wrapper/SkyCN.app/"
-    rsync -a "$SKYPORT_HOME/Patches/" "$RT/Patches/" 2>/dev/null || true
-    rsync -a --exclude 'drive_c/FeverApps/sky' \
-          "$SKYPORT_HOME/Wrapper/SkyCN.app/Contents/SharedSupport/prefix/" \
-          "$RT/prefix-template/" 2>/dev/null || true
+    ditto "$SKYPORT_HOME/Patches" "$RT/Patches" 2>/dev/null || true
+    CLEAN_TEMPLATE="${CLEAN_TEMPLATE:-$ROOT/build/clean-template}"
+    if [[ -d "$CLEAN_TEMPLATE" ]]; then
+        ditto "$CLEAN_TEMPLATE" "$RT/prefix-template"
+    else
+        rsync -a --exclude 'drive_c/FeverApps/sky' \
+              "$SKYPORT_HOME/Wrapper/SkyCN.app/Contents/SharedSupport/prefix/" \
+              "$RT/prefix-template/" 2>/dev/null || true
+    fi
+    bash "$ROOT/scripts/sanitize-prefix.sh" "$RT/prefix-template" >/dev/null
     printf '%s\n' "${RUNTIME_STAMP:-$(date +%Y%m%d%H%M)}" > "$RT/STAMP"
     echo "已内置运行时（$(du -sh "$RT" | cut -f1)）"
 fi
