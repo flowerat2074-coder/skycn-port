@@ -106,17 +106,65 @@ final class ContainerStore {
 
     init() { load() }
 
+    /// 旧版本是「单 prefix」模型：把已有 prefix 迁移成容器记录，不移动数据
+    private func legacyPrefixes() -> [String] {
+        [
+            appHome + "/Wrapper/SkyCN.app/Contents/SharedSupport/prefix",
+            appHome + "/Wrapper/prefix",
+        ]
+    }
+
+    private func orphanPrefixes() -> [String] {
+        var out: [String] = []
+        let dir = appHome + "/Containers"
+        if let subs = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+            for d in subs {
+                let p = dir + "/" + d + "/prefix"
+                if exists(p) { out.append(p) }
+            }
+        }
+        return out
+    }
+
     private func load() {
         if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
            let list = try? JSONDecoder().decode([Container].self, from: data), !list.isEmpty {
             items = list
+            adoptOrphans()
             return
         }
-        let def = Container(id: "default",
-                            name: "容器 #0",
-                            prefix: appHome + "/Wrapper/SkyCN.app/Contents/SharedSupport/prefix",
-                            createdAt: Date().timeIntervalSince1970)
-        items = [def]
+
+        var migrated: [Container] = []
+        var index = 0
+        for p in legacyPrefixes() where exists(p) {
+            let c = Container(id: index == 0 ? "default" : UUID().uuidString,
+                              name: "容器 #\(index)",
+                              prefix: p,
+                              createdAt: Date().timeIntervalSince1970)
+            migrated.append(c)
+            index += 1
+            dbg("migrate legacy prefix -> container: \(p)")
+        }
+        if migrated.isEmpty {
+            migrated = [Container(id: "default", name: "容器 #0",
+                                  prefix: appHome + "/Wrapper/SkyCN.app/Contents/SharedSupport/prefix",
+                                  createdAt: Date().timeIntervalSince1970)]
+        }
+        items = migrated
+        adoptOrphans()
+        save()
+        dbg("containers migrated: \(items.count)")
+    }
+
+    private func adoptOrphans() {
+        let known = Set(items.map { $0.prefix })
+        for p in orphanPrefixes() where !known.contains(p) {
+            items.append(Container(id: UUID().uuidString,
+                                   name: "容器 #\(items.count)",
+                                   prefix: p,
+                                   createdAt: Date().timeIntervalSince1970))
+            dbg("adopt existing container prefix: \(p)")
+        }
         save()
     }
 
