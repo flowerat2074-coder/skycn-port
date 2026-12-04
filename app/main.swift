@@ -1,11 +1,9 @@
-// SkyPort —— 在 Apple Silicon Mac 上启动网易发烧（FeverGames）与《光·遇》国服
+// SkyPort —— 网易发烧启动器 / 《光·遇》国服 兼容层（容器管理器版）
 //
-// 分发方式：单文件 App。运行时（Sikarugir Wine 11.0 + Mesa KosmicKrisp + DXMT +
-// wrapper + prefix 模板）内置在 App 的 Contents/SharedSupport/Runtime 中，
-// 首次运行自动展开到 ~/Games/SkyPort，之后直接启动网易启动器。
+// 设计目标：多容器（多开）、每个容器独立 Wine prefix；
+// 左侧缩略图（占位绘制）、可自定义名称、右侧「打开 / 关闭（杀进程）/ 设置」。
 import Cocoa
 import AVFoundation
-import ApplicationServices
 
 let appHome = ProcessInfo.processInfo.environment["SKYPORT_HOME"]
     ?? (NSHomeDirectory() + "/Games/SkyPort")
@@ -25,37 +23,21 @@ func dbg(_ m: String) {
     }
 }
 
-// MARK: - 输入相关（麦克风授权）
-
-func requestMicPermission() {
-    switch AVCaptureDevice.authorizationStatus(for: .audio) {
-    case .notDetermined:
-        AVCaptureDevice.requestAccess(for: .audio) { granted in
-            dbg("microphone granted=\(granted)")
-        }
-    default:
-        break
-    }
-}
+// MARK: - 运行时
 
 struct Runtime {
-    let root: String        // Sikarugir: SharedSupport/wine；Gcenx: Engine/.../wine
+    let root: String
     let wine: String
     let isSikarugir: Bool
-    var wrapperApp: String? = nil   // 若为 SkyCN 布局，指向 .app 根
+    var wrapperApp: String? = nil
 }
 
 func detectRuntime() -> Runtime? {
-    // 优先：与 SkyCN 安装后完全一致的 wrapper 布局
     let sky = appHome + "/Wrapper/SkyCN.app"
     let skyWine = sky + "/Contents/SharedSupport/wine/bin/wine"
     if exists(skyWine) {
         return Runtime(root: sky + "/Contents/SharedSupport/wine", wine: skyWine,
                        isSikarugir: true, wrapperApp: sky)
-    }
-    let sik = envPath("Runtime")
-    if exists(sik + "/wine/bin/wine") {
-        return Runtime(root: sik, wine: sik + "/wine/bin/wine", isSikarugir: true)
     }
     let legacyRoot = envPath("Engine/Wine Staging.app/Contents/Resources/wine")
     if exists(legacyRoot + "/bin/wine") {
@@ -64,112 +46,316 @@ func detectRuntime() -> Runtime? {
     return nil
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    var window: NSWindow!
-    var statusLabels: [String: NSTextField] = [:]
-    var logView: NSTextView!
-    var launchButton: NSButton!
-    var imeStarted = false
+func bundledRuntime() -> String? {
+    let p = Bundle.main.bundlePath + "/Contents/SharedSupport/Runtime"
+    return exists(p + "/Diagnostics/wine-build/engine-socketbuf") ? p : nil
+}
 
-    var prefix: String {
-        let sky = appHome + "/Wrapper/SkyCN.app/Contents/SharedSupport/prefix"
-        return exists(sky) ? sky : appHome + "/Wrapper/prefix"
+func runtimeEnvironment(_ rt: Runtime, winPrefix: String) -> [String: String] {
+    var e = ProcessInfo.processInfo.environment
+    e["WINEPREFIX"] = winPrefix
+    e["ROSETTA_ADVERTISE_AVX"] = "1"
+    e["LANG"] = "zh_CN.UTF-8"
+    guard rt.isSikarugir else {
+        e["WINEDEBUG"] = "-all"
+        return e
+    }
+    let fw = rt.wrapperApp.map { $0 + "/Contents/Frameworks" } ?? (rt.root + "/Frameworks")
+    let res = rt.wrapperApp.map { $0 + "/Contents/Resources" } ?? (rt.root + "/Resources")
+    let libs = rt.root + "/lib/"
+    e["CX_ROOT"] = rt.root
+    e["WINEDLLPATH"] = [libs + "x86_64-windows", libs + "i386-windows", libs + "x86_64-unix"]
+        .joined(separator: ":")
+    e["WINEDLLPATH_CNCD"] = fw + "/renderer/cnc_ddraw/wine"
+    e["WINEDLLPATH_DXMT"] = fw + "/renderer/dxmt/wine"
+    e["WINEDLLPATH_PREPEND"] = fw + "/renderer/dxmt/wine"
+    e["VK_DRIVER_FILES"] = res + "/vulkan/icd.d/kosmickrisp_mesa_icd.json"
+    e["GST_PLUGIN_PATH"] = fw + "/GStreamer.framework/Libraries/gstreamer-1.0"
+    let gptk = fw + "/renderer/d3dmetal/external/libd3dshared.dylib"
+    e["CX_APPLEGPTK_LIBD3DSHARED_PATH"] = gptk
+    e["CX_APPLEGPT_LIBD3DSHARED_PATH"] = gptk
+    e["SikarugirAppWine11"] = "1"
+    e["WINEESYNC"] = "1"
+    e["WINEMSYNC"] = "0"
+    e["CX_FWD_COMPAT_GL_CTX"] = "1"
+    e["DXMT_ALLOW_CROSS_PROCESS_SWAPCHAIN"] = "1"
+    e["MVK_CONFIG_FAST_MATH_ENABLED"] = "0"
+    e["MVK_CONFIG_RESUME_LOST_DEVICE"] = "1"
+    e["MTL_HUD_ENABLED"] = "0"
+    e["QMLSCENE_DEVICE"] = "softwarecontext"
+    e["SDL_JOYSTICK_MFI"] = "0"
+    e["WINEBOOT_HIDE_DIALOG"] = "1"
+    e["WINEDEBUG"] = "err-all,warn-all,fixme-all,trace-all"
+    e["PATH"] = rt.root + "/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    return e
+}
+
+// MARK: - 容器
+
+struct Container: Codable {
+    var id: String
+    var name: String
+    var prefix: String
+    var createdAt: Double
+}
+
+final class ContainerStore {
+    static let shared = ContainerStore()
+    var items: [Container] = []
+    private let path = envPath("containers.json")
+
+    init() { load() }
+
+    private func load() {
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let list = try? JSONDecoder().decode([Container].self, from: data), !list.isEmpty {
+            items = list
+            return
+        }
+        let def = Container(id: "default",
+                            name: "容器 #0",
+                            prefix: appHome + "/Wrapper/SkyCN.app/Contents/SharedSupport/prefix",
+                            createdAt: Date().timeIntervalSince1970)
+        items = [def]
+        save()
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        dbg("didFinishLaunching " + ISO8601DateFormatter().string(from: Date()))
-        buildMenu()
+    func save() {
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: URL(fileURLWithPath: path))
+        }
+    }
 
-        let W: CGFloat = 640, H: CGFloat = 580
+    func add(name: String, prefix: String) -> Container {
+        let c = Container(id: UUID().uuidString,
+                          name: name,
+                          prefix: prefix,
+                          createdAt: Date().timeIntervalSince1970)
+        items.append(c)
+        save()
+        return c
+    }
+
+    func update(_ c: Container) {
+        if let i = items.firstIndex(where: { $0.id == c.id }) { items[i] = c; save() }
+    }
+}
+
+// MARK: - 占位缩略图
+
+func placeholderThumbnail(index: Int, size: NSSize) -> NSImage {
+    let palettes: [(NSColor, NSColor)] = [
+        (NSColor(calibratedRed: 0.36, green: 0.62, blue: 0.95, alpha: 1),
+         NSColor(calibratedRed: 0.93, green: 0.63, blue: 0.86, alpha: 1)),
+        (NSColor(calibratedRed: 0.18, green: 0.42, blue: 0.68, alpha: 1),
+         NSColor(calibratedRed: 0.55, green: 0.86, blue: 0.94, alpha: 1)),
+        (NSColor(calibratedRed: 0.45, green: 0.32, blue: 0.78, alpha: 1),
+         NSColor(calibratedRed: 0.96, green: 0.55, blue: 0.42, alpha: 1)),
+        (NSColor(calibratedRed: 0.15, green: 0.55, blue: 0.48, alpha: 1),
+         NSColor(calibratedRed: 0.93, green: 0.86, blue: 0.45, alpha: 1)),
+    ]
+    let p = palettes[index % palettes.count]
+    let img = NSImage(size: size)
+    img.lockFocus()
+    let rect = NSRect(origin: .zero, size: size)
+    let path = NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10)
+    let grad = NSGradient(starting: p.0, ending: p.1)
+    grad?.draw(in: path, angle: -50)
+    // 云层占位
+    let cloud = NSBezierPath(ovalIn: NSRect(x: size.width * 0.12, y: size.height * 0.48,
+                                            width: size.width * 0.42, height: size.height * 0.3))
+    NSColor(white: 1, alpha: 0.35).setFill(); cloud.fill()
+    let cloud2 = NSBezierPath(ovalIn: NSRect(x: size.width * 0.42, y: size.height * 0.55,
+                                             width: size.width * 0.46, height: size.height * 0.34))
+    NSColor(white: 1, alpha: 0.22).setFill(); cloud2.fill()
+    let word = "光·遇" as NSString
+    let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: max(13, size.height * 0.2), weight: .bold),
+        .foregroundColor: NSColor(white: 1, alpha: 0.92)
+    ]
+    let ws = word.size(withAttributes: attrs)
+    word.draw(at: NSPoint(x: 10, y: size.height - ws.height - 8), withAttributes: attrs)
+    img.unlockFocus()
+    return img
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+// MARK: - 容器行视图
+
+final class ContainerRowView: NSView {
+    let container: Container
+    let index: Int
+    var onLaunch: ((Container) -> Void)?
+    var onKill: ((Container) -> Void)?
+    var onSettings: ((Container) -> Void)?
+
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let metaLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let thumb = NSImageView()
+    private let launchButton = NSButton()
+    private let killButton = NSButton()
+    private let settingsButton = NSButton()
+
+    init(container: Container, index: Int, width: CGFloat) {
+        self.container = container
+        self.index = index
+        let h: CGFloat = 104
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: h))
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1).cgColor
+        layer?.cornerRadius = 12
+
+        thumb.image = placeholderThumbnail(index: index, size: NSSize(width: 132, height: 74))
+        thumb.frame = NSRect(x: 16, y: 15, width: 132, height: 74)
+        thumb.imageScaling = .scaleAxesIndependently
+        thumb.wantsLayer = true
+        thumb.layer?.cornerRadius = 9
+        thumb.layer?.masksToBounds = true
+        addSubview(thumb)
+
+        nameLabel.stringValue = container.name
+        nameLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+        nameLabel.textColor = .white
+        nameLabel.frame = NSRect(x: 164, y: h - 38, width: width - 480, height: 22)
+        addSubview(nameLabel)
+
+        metaLabel.stringValue = "Sikarugir 11.0   ·   3600 × 2250   ·   多开容器"
+        metaLabel.font = .systemFont(ofSize: 11)
+        metaLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1)
+        metaLabel.frame = NSRect(x: 164, y: h - 62, width: width - 480, height: 16)
+        addSubview(metaLabel)
+
+        statusLabel.stringValue = "未运行"
+        statusLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        statusLabel.textColor = NSColor(calibratedWhite: 0.7, alpha: 1)
+        statusLabel.frame = NSRect(x: 164, y: 16, width: 200, height: 16)
+        addSubview(statusLabel)
+
+        let btnW: CGFloat = 66, btnH: CGFloat = 30
+        var bx = width - 16 - btnW
+        settingsButton.title = "设置"
+        settingsButton.bezelStyle = .rounded
+        settingsButton.target = self
+        settingsButton.action = #selector(settingsTapped)
+        settingsButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
+        addSubview(settingsButton)
+
+        bx -= btnW + 8
+        killButton.title = "关闭"
+        killButton.bezelStyle = .rounded
+        killButton.target = self
+        killButton.action = #selector(killTapped)
+        killButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
+        addSubview(killButton)
+
+        bx -= btnW + 8
+        launchButton.title = "打开"
+        launchButton.bezelStyle = .rounded
+        launchButton.keyEquivalent = ""
+        launchButton.target = self
+        launchButton.action = #selector(launchTapped)
+        launchButton.frame = NSRect(x: bx, y: (h - btnH) / 2, width: btnW, height: btnH)
+        addSubview(launchButton)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedWhite: 0.12, alpha: 1).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).fill()
+    }
+
+    func setRunning(_ running: Bool) {
+        statusLabel.stringValue = running ? "运行中" : "未运行"
+        statusLabel.textColor = running
+            ? NSColor(calibratedRed: 0.4, green: 0.85, blue: 0.55, alpha: 1)
+            : NSColor(calibratedWhite: 0.7, alpha: 1)
+        launchButton.isEnabled = !running
+        killButton.isEnabled = running
+    }
+
+    @objc func launchTapped() { onLaunch?(container) }
+    @objc func killTapped() { onKill?(container) }
+    @objc func settingsTapped() { onSettings?(container) }
+}
+
+// MARK: - 主控制器
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow!
+    var listContainer: FlippedView!
+    var scroll: NSScrollView!
+    var runningTasks: [String: Process] = [:]
+    var imeWatchers: [String: Process] = [:]
+    var imeLastMode: [String: Int] = [:]
+    var rowViews: [String: ContainerRowView] = [:]
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        dbg("didFinishLaunching \(ISO8601DateFormatter().string(from: Date()))")
+        buildMenu()
+        requestMicPermission()
+
+        let W: CGFloat = 980, H: CGFloat = 640
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
-        w.title = "光·遇 for Mac"
+        w.title = "SkyPort"
+        w.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: 1)
         w.center()
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: W, height: H))
 
-        let title = NSTextField(labelWithString: "SkyPort")
-        title.font = .systemFont(ofSize: 22, weight: .semibold)
-        title.frame = NSRect(x: 20, y: H - 52, width: 400, height: 30)
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: 1).cgColor
+
+        let title = NSTextField(labelWithString: "SkyPort 容器")
+        title.font = .systemFont(ofSize: 24, weight: .bold)
+        title.textColor = .white
+        title.frame = NSRect(x: 24, y: H - 58, width: 400, height: 30)
         content.addSubview(title)
 
-        let subtitle = NSTextField(labelWithString: "网易发烧启动器与《光·遇》国服的兼容环境")
-        subtitle.textColor = .secondaryLabelColor
-        subtitle.frame = NSRect(x: 20, y: H - 74, width: 500, height: 18)
+        let subtitle = NSTextField(labelWithString: "每个容器是独立的 Wine 前缀，可同时登录不同账号")
+        subtitle.font = .systemFont(ofSize: 12)
+        subtitle.textColor = NSColor(calibratedWhite: 0.6, alpha: 1)
+        subtitle.frame = NSRect(x: 24, y: H - 82, width: 600, height: 18)
         content.addSubview(subtitle)
 
-        let keys = ["运行时", "Wine 引擎", "独立前缀", "网易启动器", "游戏文件", "输入法桥接"]
-        var y = H - 104
-        for key in keys {
-            let name = NSTextField(labelWithString: key)
-            name.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
-            name.frame = NSRect(x: 22, y: y, width: 92, height: 18)
-            content.addSubview(name)
-            let value = NSTextField(labelWithString: "检查中…")
-            value.textColor = .secondaryLabelColor
-            value.lineBreakMode = .byTruncatingMiddle
-            value.frame = NSRect(x: 120, y: y, width: 480, height: 18)
-            content.addSubview(value)
-            statusLabels[key] = value
-            y -= 24
-        }
+        let addBtn = NSButton(title: "＋ 新建容器", target: self, action: #selector(newContainer))
+        addBtn.bezelStyle = .rounded
+        addBtn.frame = NSRect(x: W - 260, y: H - 62, width: 120, height: 32)
+        content.addSubview(addBtn)
 
-        y -= 10
-        launchButton = NSButton(title: "启动网易发烧启动器", target: self, action: #selector(launchLauncher))
-        launchButton.bezelStyle = .rounded
-        launchButton.keyEquivalent = "\r"
-        launchButton.frame = NSRect(x: 20, y: y, width: 190, height: 30)
-        content.addSubview(launchButton)
+        let micBtn = NSButton(title: "麦克风自检", target: self, action: #selector(micSelfTest))
+        micBtn.bezelStyle = .rounded
+        micBtn.frame = NSRect(x: W - 136, y: H - 62, width: 112, height: 32)
+        content.addSubview(micBtn)
 
-        let diag = NSButton(title: "导出诊断", target: self, action: #selector(exportDiagnostics))
-        diag.bezelStyle = .rounded
-        diag.frame = NSRect(x: 220, y: y, width: 110, height: 30)
-        content.addSubview(diag)
-
-        let micTest = NSButton(title: "麦克风自检", target: self, action: #selector(micSelfTest))
-        micTest.bezelStyle = .rounded
-        micTest.frame = NSRect(x: 340, y: y, width: 130, height: 30)
-        content.addSubview(micTest)
-
-        let folder = NSButton(title: "打开项目目录", target: self, action: #selector(openFolder))
-        folder.bezelStyle = .rounded
-        folder.frame = NSRect(x: 480, y: y, width: 130, height: 30)
-        content.addSubview(folder)
-
-        y -= 36
-        let note = NSTextField(labelWithString: "首次使用：在启动器里登录并下载游戏（约 5.2 GB）。")
-        note.textColor = .secondaryLabelColor
-        note.font = .systemFont(ofSize: 11)
-        note.frame = NSRect(x: 22, y: y, width: 590, height: 16)
-        content.addSubview(note)
-
-        y -= 14
-        let scroll = NSScrollView(frame: NSRect(x: 20, y: 16, width: W - 40, height: y - 16))
+        scroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: W - 40, height: H - 120))
         scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        let tv = NSTextView(frame: scroll.bounds)
-        tv.isEditable = false
-        tv.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        tv.string = "就绪。\n"
-        scroll.documentView = tv
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        listContainer = FlippedView(frame: NSRect(x: 0, y: 0, width: W - 40, height: 0))
+        listContainer.wantsLayer = true
+        scroll.documentView = listContainer
         content.addSubview(scroll)
-        logView = tv
 
         w.contentView = content
         w.makeKeyAndOrderFront(nil)
-        requestMicPermission()
         window = w
-        refreshStatus()
 
-        if CommandLine.arguments.contains("--diag") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.exportDiagnostics() }
+        rebuildList()
+
+        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refreshRunningState()
         }
-        if CommandLine.arguments.contains("--mictest") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.micSelfTest() }
-        }
+
         if CommandLine.arguments.contains("--launch") {
-            log("检测到 --launch，自动启动…")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.launchLauncher() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                if let first = ContainerStore.shared.items.first { self.launch(first) }
+            }
         }
     }
 
@@ -186,75 +372,129 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = main
     }
 
-    func log(_ s: String) {
-        DispatchQueue.main.async {
-            self.logView.string += s + "\n"
-            self.logView.scrollToEndOfDocument(nil)
+    // MARK: 列表
+
+    func rebuildList() {
+        for v in listContainer.subviews { v.removeFromSuperview() }
+        rowViews.removeAll()
+        let width = window.frame.width - 40
+        let rowH: CGFloat = 104, gap: CGFloat = 12
+        var y: CGFloat = 0
+        for (i, c) in ContainerStore.shared.items.enumerated() {
+            let row = ContainerRowView(container: c, index: i, width: width)
+            row.onLaunch = { [weak self] c in self?.launch(c) }
+            row.onKill = { [weak self] c in self?.kill(c) }
+            row.onSettings = { [weak self] c in self?.settings(c) }
+            row.setRunning(runningTasks[c.id]?.isRunning == true)
+            row.frame = NSRect(x: 0, y: y, width: width, height: rowH)
+            listContainer.addSubview(row)
+            rowViews[c.id] = row
+            y += rowH + gap
+        }
+        let h = max(y, 10)
+        listContainer.frame = NSRect(x: 0, y: 0, width: width, height: h)
+    }
+
+    func refreshRunningState() {
+        for (id, row) in rowViews {
+            row.setRunning(runningTasks[id]?.isRunning == true)
         }
     }
 
-    func refreshStatus() {
-        let rt = detectRuntime()
-        set("运行时", rt == nil ? "缺失" : (rt!.isSikarugir ? "Sikarugir 11.0" : "Gcenx 11.x"))
-        set("Wine 引擎", rt == nil ? "缺失" : "就绪")
-        set("独立前缀", exists(prefix) ? "就绪" : "缺失")
-        set("网易启动器", exists(prefix + "/drive_c/Program Files/FeverGames/FeverGamesLauncher.exe")
-            ? "已安装" : "未安装")
-        set("游戏文件", exists(prefix + "/drive_c/FeverApps/sky/Sky.exe") ? "已下载（5.2 GB）" : "未下载")
-        let ime = appHome + "/Patches/skycn_ime_candidate.dylib"
-        set("输入法桥接", exists(ime) ? "已启用" : "未安装")
-    }
+    // MARK: 动作
 
-    func set(_ key: String, _ text: String) {
-        DispatchQueue.main.async { self.statusLabels[key]?.stringValue = text }
-    }
-
-    // MARK: - 内置运行时（单 App 分发）
-
-    var bundledRuntime: String? {
-        let p = Bundle.main.bundlePath + "/Contents/SharedSupport/Runtime"
-        return exists(p + "/Diagnostics/wine-build/engine-socketbuf") ? p : nil
-    }
-
-    func runtimeStamp() -> String {
-        (try? String(contentsOfFile: envPath(".skyport-runtime-version"), encoding: .utf8)) ?? ""
-    }
-
-    /// 首次运行/运行时版本变化时，把 App 内置运行时展开到用户目录
-    func bootstrapRuntimeIfNeeded(_ done: @escaping (Bool) -> Void) {
-        guard let R = bundledRuntime else { done(true); return }
-        let engine = envPath("Diagnostics/wine-build/engine-socketbuf")
-        let wrapper = envPath("Wrapper/SkyCN.app")
-        let stamp = (try? String(contentsOfFile: R + "/STAMP", encoding: .utf8)) ?? ""
-        if exists(engine + "/bin/wine"), exists(wrapper + "/Contents/SharedSupport/wine"),
-           runtimeStamp() == stamp, stamp != "" {
-            done(true); return
+    func launch(_ c: Container) {
+        guard let rt = detectRuntime() else { showAlert("运行时缺失", "请先让 SkyPort 展开运行时"); return }
+        if runningTasks[c.id]?.isRunning == true { return }
+        guard exists(c.prefix + "/drive_c/Program Files/FeverGames/FeverGamesLauncher.exe") else {
+            showAlert("容器未就绪", "这个容器还没有安装网易发烧启动器。"); return
         }
-        log("首次运行：正在展开内置运行时（约 2 GB，只需一次）…")
+        ensureSupportLibs(rt)
+        applyDPISettings(prefix: c.prefix)
+        let logPath = appHome + "/Logs/launcher-\(c.id).log"
+        try? FileManager.default.createDirectory(atPath: appHome + "/Logs", withIntermediateDirectories: true)
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: rt.wine)
+        task.arguments = ["FeverGamesLauncher.exe"]
+        task.currentDirectoryURL = URL(fileURLWithPath: c.prefix + "/drive_c/Program Files/FeverGames")
+        task.environment = runtimeEnvironment(rt, winPrefix: c.prefix)
+        FileManager.default.createFile(atPath: logPath, contents: nil)
+        if let fh = FileHandle(forWritingAtPath: logPath) {
+            task.standardOutput = fh; task.standardError = fh
+        }
+        do {
+            try task.run()
+            runningTasks[c.id] = task
+            refreshRunningState()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.startIMEWatcher(c, rt: rt) }
+        } catch {
+            showAlert("启动失败", error.localizedDescription)
+        }
+    }
+
+    func kill(_ c: Container) {
+        runningTasks[c.id]?.terminate()
+        runningTasks[c.id] = nil
+        imeWatchers[c.id]?.terminate(); imeWatchers[c.id] = nil
+        guard let rt = detectRuntime() else { return }
+        let srv = rt.root + "/bin/wineserver"
+        let t = Process()
+        t.executableURL = URL(fileURLWithPath: srv)
+        t.arguments = ["-k"]
+        t.environment = runtimeEnvironment(rt, winPrefix: c.prefix)
+        try? t.run()
+        refreshRunningState()
+    }
+
+    func settings(_ c: Container) {
+        let alert = NSAlert()
+        alert.messageText = "容器设置"
+        alert.informativeText = "重命名容器，或打开它的数据目录。"
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "打开目录")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = c.name
+        alert.accessoryView = field
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            var updated = c
+            updated.name = field.stringValue.isEmpty ? c.name : field.stringValue
+            ContainerStore.shared.update(updated)
+            rebuildList()
+        } else if resp == .alertSecondButtonReturn {
+            NSWorkspace.shared.open(URL(fileURLWithPath: c.prefix))
+        }
+    }
+
+    @objc func newContainer() {
+        guard let rt = detectRuntime() else { showAlert("运行时缺失", "请先展开运行时"); return }
+        let store = ContainerStore.shared
+        let n = store.items.count
+        let alert = NSAlert()
+        alert.messageText = "新建容器"
+        alert.informativeText = "将复制一份干净的 prefix（含启动器，不含游戏），用于多开。"
+        alert.addButton(withTitle: "创建")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = "容器 #\(n)"
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.isEmpty ? "容器 #\(n)" : field.stringValue
+        let id = UUID().uuidString
+        let prefix = appHome + "/Containers/" + id + "/prefix"
+        let c = store.add(name: name, prefix: prefix)
+        rebuildList()
         DispatchQueue.global().async {
-            func copy(_ src: String, _ dst: String) {
+            let src = (bundledRuntime() ?? "") + "/prefix-template"
+            try? FileManager.default.createDirectory(atPath: appHome + "/Containers/" + id,
+                                                     withIntermediateDirectories: true)
+            if exists(src) {
                 let t = Process()
                 t.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                t.arguments = [src, dst]
-                try? t.run()
-                t.waitUntilExit()
+                t.arguments = [src, prefix]
+                try? t.run(); t.waitUntilExit()
             }
-            try? FileManager.default.createDirectory(atPath: engine, withIntermediateDirectories: true)
-            copy(R + "/Diagnostics/wine-build/engine-socketbuf", engine)
-            if exists(R + "/Diagnostics/gpu-spoof") {
-                copy(R + "/Diagnostics/gpu-spoof", envPath("Diagnostics/gpu-spoof"))
-            }
-            try? FileManager.default.createDirectory(atPath: wrapper, withIntermediateDirectories: true)
-            copy(R + "/Wrapper/SkyCN.app", wrapper)
-            try? FileManager.default.createDirectory(atPath: envPath("Patches"), withIntermediateDirectories: true)
-            copy(R + "/Patches", envPath("Patches"))
-            let prefix = wrapper + "/Contents/SharedSupport/prefix"
-            if !exists(prefix) {
-                try? FileManager.default.createDirectory(
-                    atPath: wrapper + "/Contents/SharedSupport", withIntermediateDirectories: true)
-                copy(R + "/prefix-template", prefix)
-            }
-            // Wine 用户目录映射：当前用户 -> 模板里的 Sikarugir
             let users = prefix + "/drive_c/users"
             let me = NSUserName()
             if !exists(users + "/" + me), exists(users + "/Sikarugir") {
@@ -265,69 +505,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? FileManager.default.createSymbolicLink(atPath: prefix + "/dosdevices/z:",
                                                             withDestinationPath: "/")
             }
-            try? stamp.write(toFile: envPath(".skyport-runtime-version"), atomically: true, encoding: .utf8)
             DispatchQueue.main.async {
-                self.log("运行时已就绪。")
-                done(true)
+                self.showAlert("容器已创建", "「\(c.name)」已准备好，启动后可在里面登录并下载游戏。")
             }
         }
     }
 
-    // MARK: - 输入法自动切换（常驻轻量查询进程，避免反复唤醒 Wine）
-
-    var imeWatcher: Process?
-
-    func startInputMethodWatcher(_ rt: Runtime) {
-        if imeStarted { return }
-        imeStarted = true
-        // 把控制工具放进 prefix，启动常驻的焦点查询进程
-        let ctlSrc = Bundle.main.bundlePath + "/Contents/Resources/skyport-ctl.exe"
-        let ctlDst = prefix + "/drive_c/skyport-ctl.exe"
-        if exists(ctlSrc) {
-            try? FileManager.default.removeItem(atPath: ctlDst)
-            try? FileManager.default.copyItem(atPath: ctlSrc, toPath: ctlDst)
-        }
-        guard exists(ctlDst) else { dbg("IME: 缺少 skyport-ctl.exe"); return }
-        let w = Process()
-        w.executableURL = URL(fileURLWithPath: rt.wine)
-        w.arguments = ["C:\\skyport-ctl.exe", "watchfocus", "C:\\skyport-focus.txt", "250"]
-        w.environment = runtimeEnvironment(rt)
-        w.standardOutput = FileHandle.nullDevice
-        w.standardError = FileHandle.nullDevice
-        do { try w.run(); imeWatcher = w } catch { dbg("IME: 焦点查询进程启动失败") ; return }
-        dbg("IME: watchfocus started pid=\(w.processIdentifier)")
-        Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-            self?.readFocusState()
-        }
-        log("输入法焦点监听已启动（聊天框自动中英切换）")
-    }
-
-    var lastFocusMode = -1
-
-    func readFocusState() {
-        let path = prefix + "/drive_c/skyport-focus.txt"
-        guard let txt = try? String(contentsOfFile: path, encoding: .utf8) else { return }
-        let parts = txt.split(separator: " ")
-        guard let first = parts.first, let mode = Int(first) else { return }
-        guard mode != lastFocusMode else { return }
-        lastFocusMode = mode
-        let chat = (mode >= 2)
-        switchInputSource(chinese: chat)
-        dbg("IME: mode=\(mode) chat=\(chat)")
-        log(chat ? "聊天框已聚焦 → 切换到中文" : "离开聊天框 → 切换到英文")
-    }
-
-    func switchInputSource(chinese: Bool) {
-        let tool = Bundle.main.bundlePath + "/Contents/Resources/imeswitch"
-        guard exists(tool) else { dbg("IME: imeswitch 缺失"); return }
-        let t = Process()
-        t.executableURL = URL(fileURLWithPath: tool)
-        t.arguments = [chinese ? "com.apple.inputmethod.SCIM.ITABC" : "com.apple.keylayout.ABC"]
-        try? t.run()
-        t.waitUntilExit()
-    }
-
-    // MARK: - 运行时环境
+    // MARK: 辅助
 
     func ensureSupportLibs(_ rt: Runtime) {
         let tmp = "/tmp/libinotify.0.dylib"
@@ -337,53 +521,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if exists(src) { try? FileManager.default.copyItem(atPath: src, toPath: tmp) }
     }
 
-    func runtimeEnvironment(_ rt: Runtime) -> [String: String] {
-        var e = ProcessInfo.processInfo.environment
-        e["WINEPREFIX"] = prefix
-        e["ROSETTA_ADVERTISE_AVX"] = "1"
-        e["LANG"] = "C.UTF-8"
-        guard rt.isSikarugir else {
-            e["WINEDEBUG"] = "-all"
-            return e
-        }
-        let fw = rt.wrapperApp.map { $0 + "/Contents/Frameworks" } ?? (rt.root + "/Frameworks")
-        let res = rt.wrapperApp.map { $0 + "/Contents/Resources" } ?? (rt.root + "/Resources")
-        let libs = rt.root + "/lib/"
-        e["CX_ROOT"] = rt.root
-        e["WINEDLLPATH"] = [libs + "x86_64-windows", libs + "i386-windows", libs + "x86_64-unix"]
-            .joined(separator: ":")
-        e["WINEDLLPATH_CNCD"] = fw + "/renderer/cnc_ddraw/wine"
-        e["WINEDLLPATH_DXMT"] = fw + "/renderer/dxmt/wine"
-        e["WINEDLLPATH_PREPEND"] = fw + "/renderer/dxmt/wine"
-        e["VK_DRIVER_FILES"] = res + "/vulkan/icd.d/kosmickrisp_mesa_icd.json"
-        e["GST_PLUGIN_PATH"] = fw + "/GStreamer.framework/Libraries/gstreamer-1.0"
-        let gptk = fw + "/renderer/d3dmetal/external/libd3dshared.dylib"
-        e["CX_APPLEGPTK_LIBD3DSHARED_PATH"] = gptk
-        e["CX_APPLEGPT_LIBD3DSHARED_PATH"] = gptk
-        e["SikarugirAppWine11"] = "1"
-        e["WINEESYNC"] = "1"
-        e["WINEMSYNC"] = "0"
-        e["CX_FWD_COMPAT_GL_CTX"] = "1"
-        e["DXMT_ALLOW_CROSS_PROCESS_SWAPCHAIN"] = "1"
-        e["MVK_CONFIG_FAST_MATH_ENABLED"] = "0"
-        e["MVK_CONFIG_RESUME_LOST_DEVICE"] = "1"
-        e["MTL_HUD_ENABLED"] = "0"
-        e["QMLSCENE_DEVICE"] = "softwarecontext"
-        e["SDL_JOYSTICK_MFI"] = "0"
-        e["WINEBOOT_HIDE_DIALOG"] = "1"
-        e["WINEDEBUG"] = "err-all,warn-all,fixme-all,trace-all"
-        e["PATH"] = rt.root + "/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        return e
-    }
-
-    /// 直接改写 prefix 的 user.reg 写入 DPI 设置（比 wine reg 快且离线可用）
-    func applyDPISettings(_ rt: Runtime, completion: @escaping () -> Void) {
+    func applyDPISettings(prefix: String) {
         let marker = prefix + "/.skyport-dpi-applied"
-        if exists(marker) { completion(); return }
+        if exists(marker) { return }
         let regPath = prefix + "/user.reg"
-        guard var text = try? String(contentsOfFile: regPath, encoding: .utf8) else {
-            completion(); return
-        }
+        guard var text = try? String(contentsOfFile: regPath, encoding: .utf8) else { return }
         func ensure(_ section: String, _ key: String, _ value: String) {
             let header = "[" + section + "]"
             if let range = text.range(of: header) {
@@ -392,8 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let next = text.range(of: "\n[", range: blockStart..<text.endIndex) {
                     blockEnd = next.lowerBound
                 }
-                let block = text[blockStart..<blockEnd]
-                if !String(block).contains("\"" + key + "\"") {
+                if !String(text[blockStart..<blockEnd]).contains("\"" + key + "\"") {
                     text = text.replacingCharacters(in: blockStart..<blockStart,
                                                     with: "\n\"" + key + "\"=" + value)
                 }
@@ -405,176 +546,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ensure("Software\\\\Wine\\\\Mac Driver", "RetinaMode", "\"y\"")
         try? text.write(toFile: regPath, atomically: true, encoding: .utf8)
         FileManager.default.createFile(atPath: marker, contents: Data())
-        log("已写入 DPI 设置（192 DPI / Retina）。")
-        completion()
     }
 
-    // MARK: - 动作
+    // MARK: 输入法自动切换（常驻 watchfocus 进程）
 
-    @objc func launchLauncher() {
-        launchButton.isEnabled = false
-        bootstrapRuntimeIfNeeded { ok in
-            guard ok, let rt = detectRuntime() else {
-                self.log("运行时不可用")
-                self.launchButton.isEnabled = true
-                return
+    func startIMEWatcher(_ c: Container, rt: Runtime) {
+        if imeWatchers[c.id]?.isRunning == true { return }
+        let ctlSrc = Bundle.main.bundlePath + "/Contents/Resources/skyport-ctl.exe"
+        let ctlDst = c.prefix + "/drive_c/skyport-ctl.exe"
+        if exists(ctlSrc) {
+            try? FileManager.default.removeItem(atPath: ctlDst)
+            try? FileManager.default.copyItem(atPath: ctlSrc, toPath: ctlDst)
+        }
+        guard exists(ctlDst) else { return }
+        let w = Process()
+        w.executableURL = URL(fileURLWithPath: rt.wine)
+        w.arguments = ["C:\\skyport-ctl.exe", "watchfocus", "C:\\skyport-focus.txt", "250"]
+        w.environment = runtimeEnvironment(rt, winPrefix: c.prefix)
+        w.standardOutput = FileHandle.nullDevice
+        w.standardError = FileHandle.nullDevice
+        do { try w.run(); imeWatchers[c.id] = w } catch { return }
+        Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.readFocus(c)
+        }
+    }
+
+    func readFocus(_ c: Container) {
+        let path = c.prefix + "/drive_c/skyport-focus.txt"
+        guard let txt = try? String(contentsOfFile: path, encoding: .utf8),
+              let first = txt.split(separator: " ").first, let mode = Int(first) else { return }
+        if imeLastMode[c.id] == mode { return }
+        imeLastMode[c.id] = mode
+        switchInputSource(chinese: mode >= 2)
+    }
+
+    func switchInputSource(chinese: Bool) {
+        let tool = Bundle.main.bundlePath + "/Contents/Resources/imeswitch"
+        guard exists(tool) else { return }
+        let t = Process()
+        t.executableURL = URL(fileURLWithPath: tool)
+        t.arguments = [chinese ? "com.apple.inputmethod.SCIM.ITABC" : "com.apple.keylayout.ABC"]
+        try? t.run(); t.waitUntilExit()
+    }
+
+    func requestMicPermission() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                dbg("microphone granted=\(granted)")
             }
-            self.ensureSupportLibs(rt)
-            self.applyDPISettings(rt) { self.startLauncher(rt) }
-        }
-    }
-
-    func startLauncher(_ rt: Runtime) {
-        let logPath = appHome + "/Logs/skyport-launcher.log"
-        try? FileManager.default.createDirectory(atPath: appHome + "/Logs",
-                                                 withIntermediateDirectories: true)
-        log("启动网易发烧启动器…")
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: rt.wine)
-        task.arguments = ["FeverGamesLauncher.exe"]
-        task.currentDirectoryURL = URL(fileURLWithPath: prefix + "/drive_c/Program Files/FeverGames")
-        task.environment = runtimeEnvironment(rt)
-        FileManager.default.createFile(atPath: logPath, contents: nil)
-        if let fh = FileHandle(forWritingAtPath: logPath) {
-            task.standardOutput = fh
-            task.standardError = fh
-        }
-        do {
-            try task.run()
-            log("已启动（PID \(task.processIdentifier)）。窗口出现需要几秒。")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.injectHooks(rt) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.startInputMethodWatcher(rt) }
-        } catch {
-            log("启动失败：\(error.localizedDescription)")
-            launchButton.isEnabled = true
-        }
-    }
-
-    func injectHooks(_ rt: Runtime) {
-        // SkyCN 布局的引擎脚本已内置 loopback 修复，无需再注入
-        guard rt.isSikarugir, rt.wrapperApp == nil else {
-            launchButton.isEnabled = true
-            return
-        }
-        let ctl = Bundle.main.bundlePath + "/Contents/Resources/skyport-ctl.exe"
-        guard exists(ctl) else { return }
-        let dst = prefix + "/drive_c/windows/system32/skyport_hooks.dll"
-        if let src = Bundle.main.bundlePath + "/Contents/Resources/skyport_hooks.dll" as String?,
-           exists(src) {
-            try? FileManager.default.removeItem(atPath: dst)
-            try? FileManager.default.copyItem(atPath: src, toPath: dst)
-        }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: rt.wine)
-        task.arguments = [ctl, "watchinject",
-                          "C:\\windows\\system32\\skyport_hooks.dll",
-                          "FeverGamesInstaller", "30"]
-        task.environment = runtimeEnvironment(rt)
-        do {
-            try task.run()
-            log("已注入兼容钩子。")
-        } catch {
-            log("钩子注入失败：\(error.localizedDescription)")
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.launchButton.isEnabled = true }
-    }
-
-    @objc func exportDiagnostics() {
-        let script = Bundle.main.bundlePath + "/Contents/Resources/diagnose.sh"
-        guard exists(script) else { log("缺少诊断脚本"); return }
-        log("正在生成诊断包…")
-        DispatchQueue.global().async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/bin/bash")
-            task.arguments = [script]
-            var env = ProcessInfo.processInfo.environment
-            env["SKYPORT_HOME"] = appHome
-            task.environment = env
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = pipe
-            do { try task.run() } catch {
-                DispatchQueue.main.async { self.log("诊断失败：\(error.localizedDescription)") }
-                return
-            }
-            task.waitUntilExit()
-            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            DispatchQueue.main.async {
-                for line in out.split(separator: "\n").suffix(4) { self.log(String(line)) }
-                NSWorkspace.shared.open(URL(fileURLWithPath: appHome + "/Diagnostics"))
-            }
-        }
-    }
-
-    func runProbe(_ name: String, _ outName: String, rt: Runtime) {
-        let probe = Bundle.main.bundlePath + "/Contents/Resources/" + name
-        guard exists(probe) else { return }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: rt.wine)
-        task.arguments = [probe]
-        task.environment = self.runtimeEnvironment(rt)
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return }
-        task.waitUntilExit()
-        let path = self.prefix + "/drive_c/" + outName
-        if let txt = try? String(contentsOfFile: path, encoding: .utf8) {
-            for line in txt.split(separator: "\n") {
-                DispatchQueue.main.async { self.log(String(line)); dbg("probe: " + String(line)) }
-            }
+        default: break
         }
     }
 
     @objc func micSelfTest() {
-        guard let rt = detectRuntime() else { log("找不到运行时"); return }
-        log("正在检测 Wine 麦克风采集…")
-        DispatchQueue.global().async {
-            self.runProbe("micprobe.exe", "micprobe-out.txt", rt: rt)
-            self.runProbe("wasapiprobe.exe", "wasapi-out.txt", rt: rt)
-            DispatchQueue.main.async { self.log("探针结束") }
+        guard let rt = detectRuntime(),
+              let c = ContainerStore.shared.items.first else { return }
+        let mic = Bundle.main.bundlePath + "/Contents/Resources/micprobe.exe"
+        let wasapi = Bundle.main.bundlePath + "/Contents/Resources/wasapiprobe.exe"
+        for (probe, out) in [(mic, "micprobe-out.txt"), (wasapi, "wasapi-out.txt")] {
+            guard exists(probe) else { continue }
+            let t = Process()
+            t.executableURL = URL(fileURLWithPath: rt.wine)
+            t.arguments = [probe]
+            t.environment = runtimeEnvironment(rt, winPrefix: c.prefix)
+            t.standardOutput = FileHandle.nullDevice
+            t.standardError = FileHandle.nullDevice
+            try? t.run(); t.waitUntilExit()
+            let txt = (try? String(contentsOfFile: c.prefix + "/drive_c/" + out, encoding: .utf8)) ?? ""
+            dbg("probe \(out):\n\(txt)")
         }
+        showAlert("麦克风自检完成", "结果已写入日志：~/Games/SkyPort/Logs/app-startup.log")
     }
 
-    @objc func micSelfTestOld() {
-        guard let rt = detectRuntime() else { log("找不到运行时"); return }
-        let probe = Bundle.main.bundlePath + "/Contents/Resources/micprobe.exe"
-        guard exists(probe) else { log("缺少麦克风探针"); return }
-        log("正在检测 Wine 麦克风采集…")
-        DispatchQueue.global().async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: rt.wine)
-            task.arguments = [probe]
-            task.environment = self.runtimeEnvironment(rt)
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = pipe
-            do { try task.run() } catch {
-                DispatchQueue.main.async { self.log("探针启动失败：\(error.localizedDescription)") }
-                return
-            }
-            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            task.waitUntilExit()
-            var result = out
-            let resultPath = self.prefix + "/drive_c/micprobe-out.txt"
-            if let txt = try? String(contentsOfFile: resultPath, encoding: .utf8), !txt.isEmpty {
-                result = txt
-            }
-            DispatchQueue.main.async {
-                for line in result.split(separator: "\n") {
-                    self.log(String(line)); dbg("micprobe: " + String(line))
-                }
-                self.log("探针结束（exit \(task.terminationStatus)）")
-                dbg("micprobe exit=\(task.terminationStatus)")
-            }
-        }
-    }
-
-    @objc func openFolder() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: appHome))
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        imeWatcher?.terminate()
+    func showAlert(_ title: String, _ text: String) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.runModal()
     }
 }
 
