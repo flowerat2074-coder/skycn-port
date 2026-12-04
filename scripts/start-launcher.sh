@@ -7,7 +7,7 @@ SKYPORT_HOME="${SKYPORT_HOME:-$HOME/Games/SkyPort}"
 WINEPREFIX="${WINEPREFIX:-$SKYPORT_HOME/Wrapper/prefix}"
 ENGINE="${ENGINE:-$SKYPORT_HOME/Engine/Wine Staging.app/Contents/Resources/wine}"
 WINE="$ENGINE/bin/wine"
-CTL='Z:\Users\yanyi\Documents\deepseek-harness\default-workspace\skycn-port\tools\skyport-ctl.exe'
+CTL="Z:$(printf '%s' "$ROOT/tools/skyport-ctl.exe" | tr '/' '\\')"
 DLL='C:\windows\system32\skyport_cpu.dll'
 
 export WINEPREFIX WINEDEBUG="${WINEDEBUG:--all}" WINEARCH=win64

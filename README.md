@@ -1,59 +1,46 @@
 # SkyPort
 
-在 Apple Silicon Mac 上运行**网易发烧游戏平台**（FeverGames）与国服《光·遇》的开源兼容环境。
+在 Apple Silicon Mac 上运行**网易发烧（FeverGames）启动器**与**《光·遇》国服**的开源封装。
 
-> 非官方项目。与网易、thatgamecompany、Sikarugir 均无隶属关系。
-> 本项目不包含游戏本体、不含网易账号、不绕过登录与安全校验。使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
+> 状态：**可运行**。已在 M5 / macOS 27 上验证：启动器可登录、可下载约 5.2 GB 游戏、可进入游戏登录界面。
+> 未修改任何游戏或启动器文件；全部兼容性工作都在 Wine 运行时与封装层完成。
 
-## 它做什么
+## 原理
 
-- 用自建 Wineskin 结构 wrapper + Gcenx Wine 引擎（x86_64 / Rosetta 2）+ MoltenVK 承载 Windows 版官方启动器
-- 官方启动器负责登录、下载、更新、校验与拉起 `Sky.exe`；SkyPort 只负责环境
-- 通过 4 个注入式补丁修复：下载链路、GPU 身份、输入法、进程守护
-- 提供原生 macOS 外壳：向导、进度、诊断导出、多开
+- 运行时：**Sikarugir Wine 11.0**（CrossOver 风格 wrapper）+ **Mesa KosmicKrisp**（Vulkan→Metal）+ **DXMT / CNC-DDraw**
+- 关键环境变量：`SikarugirAppWine11=1`、`CX_ROOT`、`WINEDLLPATH(_DXMT/_CNCD/_PREPEND)`、
+  `VK_DRIVER_FILES=…/kosmickrisp_mesa_icd.json`、`WINEESYNC=1`、`MVK_CONFIG_FAST_MATH_ENABLED=0`、`ROSETTA_ADVERTISE_AVX=1`
+- 分发：**单文件 App**（`SkyPort.app`，约 2.2 GB，运行时全内置），首次运行把运行时展开到 `~/Games/SkyPort`
+- 显示：自动写入 `LogPixels=192` + `RetinaMode=Y`，启动器按 2x 渲染、元素尺寸正常
+- 输入法：沿用运行时的 IME 候选框桥接（`Patches/skycn_ime_candidate.dylib`）
 
-## 文档
+## 使用
 
-| 文件 | 内容 |
-|---|---|
-| [PLAN.md](PLAN.md) | 实施计划：路线、架构、里程碑、验收标准、风险 |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | 已确认的产品与技术决策 |
-| [docs/COMPAT.md](docs/COMPAT.md) | 已验证的版本矩阵 |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | 常见故障与排查 |
+1. 打开 `SkyPort.app`（首次运行会自动展开运行时，约 2 分钟）
+2. 点「启动网易发烧启动器」
+3. 在启动器里登录 → 下载《光·遇》→ 开始游戏
 
-## 仓库结构
+游戏与账号数据位置：`~/Games/SkyPort/Wrapper/SkyCN.app/Contents/SharedSupport/prefix`
 
-```
-app/       SwiftUI 原生外壳
-wrapper/   .app 模板与 Info.plist
-patches/   注入式补丁（socketbuf / gpu-spoof / ime / launch-guard）
-scripts/   引擎与启动器获取、wrapper 组装、打包、诊断
-docs/      计划、兼容矩阵、故障排查
-```
-
-## 快速开始（开发态）
+## 从源码构建
 
 ```bash
-# 1. 取引擎与官方启动器安装包
-scripts/fetch-engine.sh
-scripts/fetch-launcher.sh
-
-# 2. 组装 wrapper 并初始化 prefix
-scripts/build-wrapper.sh
-
-# 3. 诊断（任何一步失败时）
-scripts/diagnose.sh
+swiftc -O -o build/app/SkyPort app/main.swift -framework Cocoa
+BUNDLE_RUNTIME=0 bash scripts/build-app.sh   # 只构建外壳
+BUNDLE_RUNTIME=1 bash scripts/build-app.sh   # 内置运行时（需 ~/Games/SkyPort 已有运行时）
 ```
 
-## 状态
+## 隐私
 
-- [x] M0 基线：Wine 11.21 prefix 建立、MoltenVK 识别 Apple M5
-- [ ] M1 下载链路（P1 socketbuf）
-- [ ] M2 图形（P2 GPU 身份层）
-- [ ] M3 输入与设备（P3 输入法）
-- [ ] M4 产品外壳
-- [ ] M5 打包发布
+- 发行物中**不包含**任何账号、token、设备指纹或用户文件
+- prefix 模板只含官方启动器程序与其公开配置，登录/下载都在用户本机完成
+- 不收集、不上传任何数据
 
-## 许可证
+## 许可
 
-本仓库代码为 [MIT](LICENSE)。随包分发的 Wine（LGPL-2.1+）与 MoltenVK（Apache-2.0）各自遵循其原始许可证，获取方式见 [NOTICE.md](NOTICE.md)。
+本仓库代码 MIT。内置的 Wine 运行时遵循其各自许可证（Wine LGPL、Mesa、DXMT 等），
+详见 `NOTICE.md`。游戏与启动器版权归网易所有，本项目不分发游戏文件。
+
+## 免责声明
+
+仅供个人在自有设备上运行已合法获取的游戏。使用前请阅读 `DISCLAIMER.md`。
